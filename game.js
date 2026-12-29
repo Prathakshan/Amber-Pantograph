@@ -83,6 +83,14 @@ const SLOW_CURE_WARNING_MS = 1100;
 const SLOW_CURE_INTERVAL_MS = 17000;
 const SLOW_CURE_DRIP_SPEED = 70;
 const SLOW_CURE_BLOCK_DURATION_MS = 9500;
+const FRACTURE_FIRST_DRIP_MS = 1200;
+const FRACTURE_DRIP_WARNING_MS = 850;
+const FRACTURE_DRIP_BEAT_MS = 1050;
+const FRACTURE_DRIP_CYCLE_PAUSE_MS = 3600;
+const FRACTURE_DRIP_SPEED = 96;
+const FRACTURE_DRIP_DAMAGE = 25;
+const FRACTURE_REVERSAL_GUARD_MS = 900;
+const FRACTURE_DRIP_LANES = [740, 850, 960];
 const CRUSTED_PERIMETER = [
   { edge: "upper", x: 820, y: 240 },
   { edge: "right", x: 920, y: 360 },
@@ -396,6 +404,29 @@ const PHASES = [
     checkpointRadius: 9,
     completionThreshold: 0.9,
   },
+  {
+    number: 20,
+    name: "Fracture Gate",
+    inputPath: [
+      { x: 330, y: 300 },
+      { x: 365, y: 295 },
+      { x: 395, y: 315 },
+      { x: 410, y: 345 },
+      { x: 390, y: 365 },
+      { x: 410, y: 395 },
+      { x: 380, y: 420 },
+      { x: 350, y: 405 },
+      { x: 320, y: 420 },
+      { x: 290, y: 395 },
+      { x: 300, y: 365 },
+      { x: 280, y: 340 },
+      { x: 300, y: 315 },
+      { x: 330, y: 300 },
+    ],
+    inputTolerance: 12,
+    wallTolerance: 28,
+    completionThreshold: 0.9,
+  },
 ];
 
 const state = {
@@ -427,6 +458,8 @@ const state = {
   resinBlocksCreated: 0,
   nextDripAt: 0,
   nextDripLane: 0,
+  fractureCycle: 1,
+  phase20ReversalGuardUntil: 0,
   integrity: 100,
   nodeLatched: false,
   nodeLocks: 0,
@@ -629,6 +662,13 @@ function phaseComplete() {
       state.checkpointIndex === phase.inputPath.length - 2 &&
       state.resinBlocksCreated > 0 &&
       state.resinBlocks.length === 0 &&
+      state.coverage.every((segment) => segmentProgress(segment) >= phase.completionThreshold)
+    );
+  }
+  if (phase.number === 20) {
+    return (
+      state.activations >= 3 &&
+      state.integrity > 0 &&
       state.coverage.every((segment) => segmentProgress(segment) >= phase.completionThreshold)
     );
   }
@@ -904,6 +944,9 @@ function beginActivation() {
       );
     } else if (currentPhase().number === 19) {
       setStatus(`Activation ${state.activations}: both flanking belts reversed. Checkpoint ${state.checkpointIndex}/5 remains in order.`);
+    } else if (currentPhase().number === 20) {
+      state.phase20ReversalGuardUntil = performance.now() + FRACTURE_REVERSAL_GUARD_MS;
+      setStatus(`Activation ${state.activations}: both belts reversed. Counterflow shields the stylus for one beat.`);
     } else if ([3, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16].includes(currentPhase().number)) {
       setStatus(`Activation ${state.activations}: both adjacent belts reversed. All three pips lit.`);
     } else {
@@ -932,6 +975,8 @@ function beginActivation() {
               ? `Activation ${state.activations}. Trace Path ${state.splitPathIndex + 1}; plan the third activation to feed Path 2.`
             : currentPhase().number === 19
               ? `Activation ${state.activations}. Checkpoint ${state.checkpointIndex}/5; plan the next step before the 3-pip chime.`
+            : currentPhase().number === 20
+              ? `Activation ${state.activations}. Read the drip rhythm; reserve the reversal beat for a falling lane.`
             : currentPhase().number === 8
               ? `Short burst ${state.activations}. Trace one corridor segment, then release at the corner.`
               : `Pantograph activated (${state.activations}). Trace the miniature line.`,
@@ -1275,6 +1320,63 @@ function updatePendulumDrips() {
   state.resinDrips = activeDrops;
 }
 
+function updateFractureDrips() {
+  if (currentPhase().number !== 20 || !state.tutorialLocked || state.won || state.lost) return;
+
+  const now = performance.now();
+  if (!state.nextDripAt) state.nextDripAt = now + FRACTURE_FIRST_DRIP_MS;
+  if (now >= state.nextDripAt) {
+    const lane = state.nextDripLane;
+    const cycle = state.fractureCycle;
+    state.resinDrips.push({
+      lane,
+      x: FRACTURE_DRIP_LANES[lane],
+      y: 205,
+      startedAt: now,
+      falling: false,
+      hitStylus: false,
+    });
+    state.nextDripLane = (lane + 1) % FRACTURE_DRIP_LANES.length;
+    if (state.nextDripLane === 0) state.fractureCycle += 1;
+    const nextDelay = lane === FRACTURE_DRIP_LANES.length - 1
+      ? FRACTURE_DRIP_CYCLE_PAUSE_MS
+      : FRACTURE_DRIP_BEAT_MS;
+    state.nextDripAt = now + nextDelay;
+    setStatus(`Fracture cycle ${cycle}: drip ${lane + 1}/3 is telegraphed. Count the falling beats.`);
+  }
+
+  const activeDrops = [];
+  const stylus = state.active ? project(state.pointer) : null;
+  for (const drip of state.resinDrips) {
+    const elapsed = now - drip.startedAt;
+    drip.falling = elapsed >= FRACTURE_DRIP_WARNING_MS;
+    drip.y = drip.falling
+      ? 205 + ((elapsed - FRACTURE_DRIP_WARNING_MS) / 1000) * FRACTURE_DRIP_SPEED
+      : 205;
+    if (drip.y > 520) continue;
+    activeDrops.push(drip);
+
+    if (
+      state.active &&
+      now > state.phase20ReversalGuardUntil &&
+      drip.falling &&
+      !drip.hitStylus &&
+      Math.hypot(stylus.x - drip.x, stylus.y - drip.y) <= RESIN_DRIP_RADIUS + 8
+    ) {
+      drip.hitStylus = true;
+      state.integrity = clamp(state.integrity - FRACTURE_DRIP_DAMAGE, 0, 100);
+      if (state.integrity === 0) {
+        losePhase();
+        return;
+      }
+      const remainingPips = Math.ceil(state.integrity / FRACTURE_DRIP_DAMAGE);
+      setStatus(`Amber impact: hull integrity ${state.integrity}%, ${remainingPips} pip${remainingPips === 1 ? "" : "s"} left.`);
+    }
+  }
+  state.resinDrips = activeDrops;
+  if (phaseComplete()) finishPhase();
+}
+
 function updateCounterCurrentDrips() {
   if (currentPhase().number !== 15 || !state.tutorialLocked || state.won || state.lost) return;
 
@@ -1385,6 +1487,15 @@ function losePhase() {
       "<li>Restart Phase 17 with full hull integrity.</li><li>Pause tracing while the warned lane is falling, then resume with small blueprint nudges.</li>";
     dialogAction.textContent = "Retry Phase 17";
     setStatus("Hull integrity depleted by pendulum drips. Phase 17 failed.");
+  } else if (currentPhase().number === 20) {
+    dialogEyebrow.textContent = "HULL INTEGRITY LOST";
+    dialogTitle.textContent = "The fracture gate collapsed";
+    dialogCopy.textContent =
+      "Repeated amber impacts emptied the hull. Watch the three-drip rhythm and time the third-activation counterflow to protect your last integrity pip.";
+    dialogInstructions.innerHTML =
+      "<li>Restart Phase 20 with four hull pips.</li><li>Pause the active stylus through falling drips; the third-activation reversal shields it briefly.</li><li>Trace every loop segment and finish with at least one pip remaining.</li>";
+    dialogAction.textContent = "Retry Phase 20";
+    setStatus("Hull integrity depleted by fracture-gate drips. Phase 20 failed.");
   } else {
     dialogEyebrow.textContent = "LINKAGE OVERLOAD";
     dialogTitle.textContent = "Tension maxed out";
@@ -1579,12 +1690,18 @@ function finishPhase() {
       "You traced both parallel blueprints in order, used the third-activation reversal to feed Path 2, and returned to hardened segments only after the resin cleared.";
     dialogInstructions.innerHTML =
       "<li>Continue to Slow Cure and break the cavern seal through five ordered checkpoints.</li><li>Replay Phase 18 to practice the split-path timing.</li>";
-  } else {
+  } else if (phase.number === 19) {
     dialogTitle.textContent = "Cavern seal broken";
     dialogCopy.textContent =
       "You cleared every seal checkpoint, kept the projected stylus inside its narrow angle corridor, and planned around the long-lived resin and three-pip belt reversals.";
     dialogInstructions.innerHTML =
       "<li>All nineteen calibration phases are complete.</li><li>Replay Phase 19 to practice the slow-cure seal trace.</li>";
+  } else {
+    dialogTitle.textContent = "Fracture gate traversed";
+    dialogCopy.textContent =
+      `You traced the dense amber loop through the three-drip rhythm and broke the gate with ${Math.ceil(state.integrity / FRACTURE_DRIP_DAMAGE)} hull pip${Math.ceil(state.integrity / FRACTURE_DRIP_DAMAGE) === 1 ? "" : "s"} remaining.`;
+    dialogInstructions.innerHTML =
+      "<li>All twenty calibration phases are complete.</li><li>Replay Phase 20 to practice the fracture-gate reversal timing.</li>";
   }
   dialogAction.textContent = phase.number < PHASES.length
     ? `Continue to Phase ${phase.number + 1}`
@@ -1607,6 +1724,8 @@ function showTutorial() {
   state.resinBlocksCreated = 0;
   state.nextDripAt = 0;
   state.nextDripLane = 0;
+  state.fractureCycle = 1;
+  state.phase20ReversalGuardUntil = 0;
   state.integrity = 100;
   state.nodeLatched = false;
   state.nodeLocks = 0;
@@ -1744,6 +1863,11 @@ function showTutorial() {
       "Trace the sharp-turn seal through five ordered checkpoints. Slow-cure resin blocks wall segments for longer, and the narrow projected corridor rewards precise stylus angles.";
     dialogInstructions.innerHTML =
       "<li>Trace each checkpoint in order; blocked checkpoints do not count until their crust thaws.</li><li>Plan several short activations ahead and watch the three pips before both flanking belts reverse.</li><li>Keep the projected stylus inside the narrow wall corridor and clear every segment to break the cavern seal.</li>";
+  } else if (phase.number === 20) {
+    dialogCopy.textContent =
+      "Trace the dense closed loop while three amber drip lanes cycle in rhythm. Every third activation reverses both belts and creates a brief counterflow guard for the active stylus.";
+    dialogInstructions.innerHTML =
+      "<li>Watch the three glowing cracks and pause tracing as each drip crosses the wall.</li><li>Count the activation pips; the third-activation reversal protects the stylus for one beat.</li><li>Complete every loop segment with at least one of your four hull pips remaining.</li>";
   } else if (phase.number === 8) {
     dialogCopy.textContent =
       "Follow the tight projected corridor one short activation burst at a time. Release at every corner before starting the next segment.";
@@ -2071,7 +2195,11 @@ function drawBlueprint() {
   context.restore();
 
   label(
-    phase.number === 18 ? "TWIN BLUEPRINTS · TRACE IN ORDER" : "MINIATURE BLUEPRINT",
+    phase.number === 18
+      ? "TWIN BLUEPRINTS · TRACE IN ORDER"
+      : phase.number === 20
+        ? "DENSE FRACTURE LOOP · THREE-DRIP RHYTHM"
+        : "MINIATURE BLUEPRINT",
     74,
     235,
     "#b4d7dc",
@@ -2205,6 +2333,14 @@ function drawBlueprint() {
       "#edc27c",
       9,
     );
+  } else if (phase.number === 20) {
+    label(
+      `FRACTURE CYCLE ${state.fractureCycle} · DRIP BEAT ${state.nextDripLane + 1}/3`,
+      75,
+      462,
+      "#edc27c",
+      9,
+    );
   }
   label(
     phase.number === 1
@@ -2243,6 +2379,8 @@ function drawBlueprint() {
                     ? "SHORT BURSTS · STOP AT EACH CORNER"
                     : phase.number === 19
                       ? `SEAL CHECKPOINT ${state.checkpointIndex}/5 · NARROW STYLUS CORRIDOR`
+                      : phase.number === 20
+                        ? "DENSE LOOP · TRACE EVERY SEGMENT · SURVIVE THE DRIP CYCLE"
                       : `CHECKPOINTS ${state.checkpointIndex}/6 · RECOVER WALL OVERSHOOTS`,
     74,
     496,
@@ -2253,6 +2391,83 @@ function drawBlueprint() {
 
 function drawResinTelegraphs() {
   const phase = currentPhase();
+  if (phase.number === 20) {
+    const warningLanes = new Set(
+      state.resinDrips.filter((drip) => !drip.falling).map((drip) => drip.lane),
+    );
+    const now = performance.now();
+    context.save();
+    for (let lane = 0; lane < FRACTURE_DRIP_LANES.length; lane += 1) {
+      const x = FRACTURE_DRIP_LANES[lane];
+      const isWarning =
+        warningLanes.has(lane) ||
+        (state.resinDrips.length === 0 && lane === state.nextDripLane);
+      const glow = context.createLinearGradient(x, 184, x, 523);
+      glow.addColorStop(0, isWarning ? "rgba(255, 180, 70, 0.24)" : "rgba(255, 180, 70, 0.025)");
+      glow.addColorStop(0.5, isWarning ? "rgba(255, 177, 61, 0.1)" : "rgba(255, 177, 61, 0.015)");
+      glow.addColorStop(1, isWarning ? "rgba(255, 180, 70, 0.09)" : "rgba(255, 180, 70, 0.025)");
+      context.fillStyle = glow;
+      context.fillRect(x - 15, 184, 30, 339);
+      context.strokeStyle = isWarning
+        ? "rgba(255, 194, 91, 0.98)"
+        : "rgba(223, 166, 91, 0.42)";
+      context.shadowColor = isWarning ? "rgba(255, 171, 56, 0.75)" : "transparent";
+      context.shadowBlur = isWarning ? 15 : 0;
+      context.lineWidth = 2;
+      context.beginPath();
+      context.moveTo(x - 13, 133);
+      context.lineTo(x - 6, 141);
+      context.lineTo(x - 10, 149);
+      context.lineTo(x + 2, 156);
+      context.lineTo(x - 1, 164);
+      context.lineTo(x + 12, 174);
+      context.stroke();
+    }
+    for (const drip of state.resinDrips) {
+      context.strokeStyle = "rgba(255, 195, 91, 0.48)";
+      context.lineWidth = drip.falling ? 6 : 2;
+      context.beginPath();
+      context.moveTo(drip.x, 190);
+      context.lineTo(drip.x, drip.y - 8);
+      context.stroke();
+      context.fillStyle = "#ffc65c";
+      context.shadowColor = "#ffae3d";
+      context.shadowBlur = drip.falling ? 18 : 10;
+      context.beginPath();
+      context.ellipse(
+        drip.x,
+        drip.y,
+        drip.falling ? 8 : 5,
+        drip.falling ? 13 : 7,
+        0,
+        0,
+        Math.PI * 2,
+      );
+      context.fill();
+    }
+    const guardRemaining = state.phase20ReversalGuardUntil - now;
+    if (state.active && guardRemaining > 0) {
+      const stylus = project(state.pointer);
+      context.strokeStyle = "rgba(124, 229, 216, 0.9)";
+      context.shadowColor = "rgba(124, 229, 216, 0.9)";
+      context.shadowBlur = 16;
+      context.lineWidth = 3;
+      context.beginPath();
+      context.arc(stylus.x, stylus.y, 22, 0, Math.PI * 2);
+      context.stroke();
+    }
+    context.restore();
+    label(
+      state.active && guardRemaining > 0
+        ? `COUNTERFLOW GUARD · ${(guardRemaining / 1000).toFixed(1)}s · CYCLE ${state.fractureCycle}`
+        : `THREE-DRIP CYCLE ${state.fractureCycle} · NEXT BEAT ${state.nextDripLane + 1}/3`,
+      700,
+      192,
+      "#edc27c",
+      10,
+    );
+    return;
+  }
   if (phase.number === 19) {
     const warningLanes = new Set(
       state.resinDrips.filter((drip) => !drip.falling).map((drip) => drip.lane),
@@ -2956,6 +3171,8 @@ function drawWall() {
                                           ? `SPLIT PATH ${state.splitPathIndex + 1}/2 · SINGLE DRIP LANE · WAIT FOR CRUST TO CLEAR`
                                           : phase.number === 19
                                             ? `SLOW CURE · SEAL CHECKPOINT ${state.checkpointIndex}/5 · NARROW SAFE CORRIDOR`
+                                              : phase.number === 20
+                                                ? `FRACTURE GATE · HULL ${Math.ceil(state.integrity / FRACTURE_DRIP_DAMAGE)}/4 PIPS · THREE-DRIP CYCLE`
                     : phase.number === 8
                       ? "NARROW CORRIDOR · RELEASE AT EACH CORNER"
                       : `CHECKPOINTS ${state.checkpointIndex}/6 · TENSION ${Math.round(state.tension)}%`,
@@ -3248,7 +3465,7 @@ function drawActivationPips() {
 
 function drawConveyor() {
   const direction = state.beltReversed ? -1 : 1;
-  if ([3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19].includes(currentPhase().number)) {
+  if ([3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20].includes(currentPhase().number)) {
     drawActivationPips();
     drawBelt(680, 572, 210, direction, `BELT A · ${direction > 0 ? "→" : "←"}`);
     drawBelt(912, 572, 210, -direction, `BELT B · ${direction > 0 ? "←" : "→"}`);
@@ -3286,6 +3503,8 @@ function drawHud() {
                 ? "HARDENED SPLATTER IMPACT"
                 : phase.number === 17
                   ? "PENDULUM HULL BREACH"
+                    : phase.number === 20
+                      ? "FRACTURE HULL BREACH"
           : "LINKAGE OVERLOAD"
       : state.won
         ? "TRACE COMPLETE"
@@ -3325,7 +3544,9 @@ function drawHud() {
                                         ? "PENDULUM REACH · DODGE DRIPS"
                                         : phase.number === 18
                                           ? `TRACE PATH ${state.splitPathIndex + 1} OF 2`
-                                          : "BREAK THE CAVERN SEAL",
+                                          : phase.number === 19
+                                            ? "BREAK THE CAVERN SEAL"
+                                            : "SURVIVE THE FRACTURE GATE",
     72,
     99,
   );
@@ -3349,6 +3570,8 @@ function drawHud() {
         ? `FIXED HIGH-SCALE RATIO ${currentScale().toFixed(1)}× · BELT FLIP IN ${next}`
       : phase.number === 18
         ? `PATH ${state.splitPathIndex + 1}/2 · BELT FLIP IN ${next}`
+        : phase.number === 20
+          ? `DRIP CYCLE ${state.fractureCycle} · BEAT ${state.nextDripLane + 1}/3 · REVERSAL IN ${next}`
         : phase.number === 19
           ? `SEAL CHECKPOINT ${state.checkpointIndex}/5 · REVERSAL IN ${next}`
       : state.tutorialLocked
@@ -3371,10 +3594,14 @@ function drawHud() {
     context.roundRect(922, 154, 192 * (state.tension / 100), 8, 4);
     context.fill();
   }
-  if ([12, 14, 17].includes(phase.number)) {
+  if ([12, 14, 17, 20].includes(phase.number)) {
     const integrityColor = state.integrity <= 35 ? "#ff6258" : "#f3bd61";
     label(
-      `${phase.number === 12 ? "NODE" : "HULL"} INTEGRITY ${state.integrity}%`,
+      phase.number === 12
+        ? `NODE INTEGRITY ${state.integrity}%`
+        : phase.number === 20
+          ? `HULL ${state.integrity}% · ${Math.ceil(state.integrity / FRACTURE_DRIP_DAMAGE)}/4 PIPS`
+          : `HULL INTEGRITY ${state.integrity}%`,
       922,
       145,
       integrityColor,
@@ -3435,6 +3662,8 @@ function drawHud() {
                                         ? "Use small nudges at 3× · release during warned drips · flanking belts flip every 3"
                                         : phase.number === 18
                                           ? `Trace Path ${state.splitPathIndex + 1}/2 · third activation feeds Path 2 · wait for crusts to thaw`
+                                        : phase.number === 20
+                                          ? "Trace the dense loop · dodge each three-drip burst · time the reversal guard"
                                           : "Trace checkpoints in order · narrow projected corridor · slow-cure blocks last 9.5s",
     72,
     642,
@@ -3450,6 +3679,7 @@ function render() {
   updateZigzagDrips();
   updateCounterCurrentDrips();
   updatePendulumDrips();
+  updateFractureDrips();
   drawBackground();
   drawBlueprint();
   drawWall();
