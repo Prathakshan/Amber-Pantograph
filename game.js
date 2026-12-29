@@ -57,6 +57,11 @@ const ZIGZAG_DRIP_SPEED = 68;
 const ZIGZAG_DRIP_DAMAGE = 25;
 const ZIGZAG_DRIP_LANES = [750, 830, 910, 990];
 const ZIGZAG_WARNING_DURATIONS = [1300, 900, 1500, 1050];
+const COUNTER_FIRST_DRIP_MS = 1800;
+const COUNTER_DRIP_WARNING_MS = 1300;
+const COUNTER_DRIP_INTERVAL_MS = 3000;
+const COUNTER_DRIP_SPEED = 70;
+const COUNTER_DRIP_LANES = [920, 840, 760, 1000];
 const CRUSTED_PERIMETER = [
   { edge: "upper", x: 820, y: 240 },
   { edge: "right", x: 920, y: 360 },
@@ -271,6 +276,21 @@ const PHASES = [
     wallTolerance: 30,
     completionThreshold: 0.9,
   },
+  {
+    number: 15,
+    name: "Counter-Current",
+    inputPath: [
+      { x: 280, y: 390 },
+      { x: 320, y: 320 },
+      { x: 360, y: 390 },
+      { x: 400, y: 320 },
+      { x: 420, y: 390 },
+    ],
+    inputTolerance: 14,
+    wallTolerance: 28,
+    checkpointRadius: 12,
+    completionThreshold: 0.9,
+  },
 ];
 
 const state = {
@@ -474,7 +494,14 @@ function phaseComplete() {
       progress() >= phase.completionThreshold
     );
   }
-  if ([4, 9].includes(phase.number)) {
+  if (phase.number === 15) {
+    return (
+      state.activations >= 3 &&
+      state.checkpointIndex === phase.inputPath.length - 2 &&
+      state.coverage.every((segment) => segmentProgress(segment) >= phase.completionThreshold)
+    );
+  }
+  if ([4, 9, 15].includes(phase.number)) {
     return (
       state.checkpointIndex === phase.inputPath.length - 2 &&
       state.tension < 100 &&
@@ -543,13 +570,14 @@ function samplePointer() {
     return;
   }
 
-  if ([4, 9].includes(phase.number)) {
+  if ([4, 9, 15].includes(phase.number)) {
     const path = currentInputPath();
     const checkpointCount = phase.inputPath.length - 2;
     const checkpoint = state.checkpointIndex < checkpointCount
       ? path[state.checkpointIndex + 1]
       : null;
     if (
+      [4, 9].includes(phase.number) &&
       checkpoint &&
       Math.hypot(state.pointer.x - checkpoint.x, state.pointer.y - checkpoint.y) <= phase.checkpointRadius
     ) {
@@ -656,7 +684,7 @@ function beginActivation() {
           ? "Activation 3: both belts reversed and the blueprint node is moving away from the drip lane."
           : `Activation ${state.activations}: both belts reversed; the node is moving toward the drip lane.`,
       );
-    } else if ([3, 5, 6, 7, 9, 10, 11, 12, 13, 14].includes(currentPhase().number)) {
+    } else if ([3, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15].includes(currentPhase().number)) {
       setStatus(`Activation ${state.activations}: both adjacent belts reversed. All three pips lit.`);
     } else {
       setStatus(`Activation ${state.activations}: the idle conveyor reversed direction.`);
@@ -676,11 +704,41 @@ function beginActivation() {
               ? `Pantograph activated (${state.activations}). Trace an open edge; both belts reverse on activation three.`
             : currentPhase().number === 14
               ? `Pantograph activated (${state.activations}). Watch the staggered cracks; pause during falling drips.`
+            : currentPhase().number === 15
+              ? `Pantograph activated (${state.activations}). Reach the next checkpoint before the third-activation shortcut.`
             : currentPhase().number === 8
               ? `Short burst ${state.activations}. Trace one corridor segment, then release at the corner.`
               : `Pantograph activated (${state.activations}). Trace the miniature line.`,
     );
   }
+}
+
+function useCounterCurrentShortcut() {
+  const phase = currentPhase();
+  if (phase.number !== 15 || state.activations % 3 !== 0) return;
+
+  const checkpointCount = phase.inputPath.length - 2;
+  if (state.checkpointIndex >= checkpointCount) {
+    setStatus(`Activation ${state.activations}: both belts reversed. Finish the final wall stroke.`);
+    return;
+  }
+
+  const segmentIndex = state.checkpointIndex;
+  const path = currentInputPath();
+  const start = path[segmentIndex];
+  const checkpoint = path[segmentIndex + 1];
+  state.coverage[segmentIndex].fill(1);
+  state.trace.push(
+    { ...project(start), breakBefore: true },
+    { ...project(checkpoint), breakBefore: false },
+  );
+  state.checkpointIndex += 1;
+  state.pointer = { ...checkpoint };
+  state.previousSample = null;
+  state.traceBreak = true;
+  setStatus(
+    `Activation ${state.activations}: both belts reversed; counter-current shortcut reached checkpoint ${state.checkpointIndex}/${checkpointCount}.`,
+  );
 }
 
 function updateBeltTaxNode() {
@@ -876,6 +934,48 @@ function updateZigzagDrips() {
   state.resinDrips = activeDrops;
 }
 
+function updateCounterCurrentDrips() {
+  if (currentPhase().number !== 15 || !state.tutorialLocked || state.won || state.lost) return;
+
+  const now = performance.now();
+  if (!state.nextDripAt) state.nextDripAt = now + COUNTER_FIRST_DRIP_MS;
+  if (now >= state.nextDripAt) {
+    const lane = state.nextDripLane;
+    state.resinDrips.push({
+      lane,
+      x: COUNTER_DRIP_LANES[lane],
+      y: 205,
+      startedAt: now,
+      falling: false,
+    });
+    state.nextDripLane = (lane + 1) % COUNTER_DRIP_LANES.length;
+    state.nextDripAt = now + COUNTER_DRIP_INTERVAL_MS;
+    setStatus(`Resin shadow ${lane + 1} is forming. Pause activation before the drip crosses.`);
+  }
+
+  const activeDrops = [];
+  const stylus = state.active ? project(state.pointer) : null;
+  for (const drip of state.resinDrips) {
+    const elapsed = now - drip.startedAt;
+    drip.falling = elapsed >= COUNTER_DRIP_WARNING_MS;
+    drip.y = drip.falling
+      ? 205 + ((elapsed - COUNTER_DRIP_WARNING_MS) / 1000) * COUNTER_DRIP_SPEED
+      : 205;
+    if (drip.y > 520) continue;
+    activeDrops.push(drip);
+
+    if (
+      state.active &&
+      drip.falling &&
+      Math.hypot(stylus.x - drip.x, stylus.y - drip.y) <= RESIN_DRIP_RADIUS + 8
+    ) {
+      losePhase();
+      return;
+    }
+  }
+  state.resinDrips = activeDrops;
+}
+
 function updateTension() {
   if (currentPhase().number !== 9 || state.won || state.lost) {
     state.lastTensionAt = 0;
@@ -926,6 +1026,15 @@ function losePhase() {
       "<li>Restart Phase 14 with a full hull integrity meter.</li><li>Watch each crack, release the activation during a falling drip, then resume the zigzag trace.</li>";
     dialogAction.textContent = "Retry Phase 14";
     setStatus("Hull integrity depleted by resin impacts. Phase 14 failed.");
+  } else if (currentPhase().number === 15) {
+    dialogEyebrow.textContent = "RESIN SHADOW IMPACT";
+    dialogTitle.textContent = "Current caught the stylus";
+    dialogCopy.textContent =
+      "A falling resin drip swept through the active wall stylus. Watch its shadow, pause activation while it crosses, and use the belt reversal to skip to checkpoints.";
+    dialogInstructions.innerHTML =
+      "<li>Retry Phase 15 and keep the stylus inactive when a resin shadow darkens.</li><li>Use every third-activation reversal to shortcut to the next checkpoint.</li>";
+    dialogAction.textContent = "Retry Phase 15";
+    setStatus("Falling resin struck the active stylus. Phase 15 failed.");
   } else {
     dialogEyebrow.textContent = "LINKAGE OVERLOAD";
     dialogTitle.textContent = "Tension maxed out";
@@ -1090,12 +1199,18 @@ function finishPhase() {
       "You traced the wall perimeter around temporary amber crusts, waited for them to thaw, and kept the conveyor reversals on their three-activation beat.";
     dialogInstructions.innerHTML =
       "<li>All thirteen calibration phases are complete.</li><li>Replay Phase 13 to practice routing around the crusted sill.</li>";
-  } else {
+  } else if (phase.number === 14) {
     dialogTitle.textContent = "Zigzag sealed";
     dialogCopy.textContent =
       "You traced the four-point zigzag, paused through staggered resin falls, protected the hull, and reversed both conveyors on every third activation.";
     dialogInstructions.innerHTML =
       "<li>All fourteen calibration phases are complete.</li><li>Replay Phase 14 to practice the staggered drip timing.</li>";
+  } else {
+    dialogTitle.textContent = "Current mastered";
+    dialogCopy.textContent =
+      "You used the opposing belts to shortcut through the checkpoints, dodged the resin shadows, and finished the wall trace.";
+    dialogInstructions.innerHTML =
+      "<li>All fifteen calibration phases are complete.</li><li>Replay Phase 15 to practice the counter-current timing.</li>";
   }
   dialogAction.textContent = phase.number < PHASES.length
     ? `Continue to Phase ${phase.number + 1}`
@@ -1218,6 +1333,11 @@ function showTutorial() {
       "Trace the alternating four-point zigzag while staggered resin drips fall across the wall. A drop striking the active stylus damages hull integrity, so pause briefly when a ceiling crack glows.";
     dialogInstructions.innerHTML =
       "<li>Staggered crack glows warn which drip is about to fall; an inactive stylus cannot be hit.</li><li>Release the mouse or Space activation during a falling drip, then resume tracing when the lane clears.</li><li>Protect hull integrity and complete the zigzag; both paired conveyors reverse every third activation.</li>";
+  } else if (phase.number === 15) {
+    dialogCopy.textContent =
+      "Follow the checkpointed wall zigzag between two opposing conveyors. Every third activation reverses both belts and shortcuts the stylus to the next checkpoint; resin shadows warn where falling drips will cross.";
+    dialogInstructions.innerHTML =
+      "<li>Trace each segment in order; checkpoints must be cleared sequentially.</li><li>Use activations one and two to position, then let the third-activation reversal carry you to the next checkpoint.</li><li>Pause activation when a resin shadow darkens over the wall. A falling drip hitting the active stylus ends the phase.</li>";
   } else if (phase.number === 8) {
     dialogCopy.textContent =
       "Follow the tight projected corridor one short activation burst at a time. Release at every corner before starting the next segment.";
@@ -1298,6 +1418,7 @@ function lockTutorial() {
   }
   if (phase.number === 13) state.nextDripAt = performance.now() + CRUSTED_FIRST_DRIP_MS;
   if (phase.number === 14) state.nextDripAt = performance.now() + ZIGZAG_FIRST_DRIP_MS;
+  if (phase.number === 15) state.nextDripAt = performance.now() + COUNTER_FIRST_DRIP_MS;
   setStatus(
     phase.number === 1
       ? "Tutorial locked. Trace the straight blueprint line onto the wall."
@@ -1325,7 +1446,9 @@ function lockTutorial() {
                             ? "Watch the node approach the glowing drip lane; reverse the belt on activation three."
                             : phase.number === 13
                               ? "Trace open wall edges around temporary resin crusts; every third activation reverses both belts."
-                              : "Trace the zigzag; release during glowing drip warnings to protect hull integrity.",
+                              : phase.number === 14
+                                ? "Trace the zigzag; release during glowing drip warnings to protect hull integrity."
+                                : "Trace ordered checkpoints; the third-activation reversal shortcuts to the next.",
   );
 }
 
@@ -1558,6 +1681,12 @@ function drawBlueprint() {
     node(state.beltNodeX, BELT_TAX_NODE_Y, nodeColor, 8);
     label("THIRD ACTIVATION REVERSES THE CARRIER", 75, 366, "#edc27c", 9);
   }
+  if (phase.number === 15) {
+    const direction = state.beltReversed ? -1 : 1;
+    drawBelt(76, 253, 145, direction, "CURRENT A");
+    drawBelt(260, 253, 145, -direction, "CURRENT B");
+    label("THIRD ACTIVATION SHORTCUTS TO THE NEXT CHECKPOINT", 75, 462, "#edc27c", 9);
+  }
   label(
     phase.number === 1
       ? "TRACE THIS LINE"
@@ -1583,6 +1712,8 @@ function drawBlueprint() {
                       ? "CLOSED WALL PERIMETER · ROUTE AROUND TEMPORARY CRUSTS"
                     : phase.number === 14
                       ? "FOUR-POINT ZIGZAG · PAUSE DURING FALLING DRIPS"
+                    : phase.number === 15
+                      ? `COUNTER-CURRENT · CHECKPOINTS ${state.checkpointIndex}/3`
                   : phase.number === 8
                     ? "SHORT BURSTS · STOP AT EACH CORNER"
                     : `CHECKPOINTS ${state.checkpointIndex}/6 · RECOVER WALL OVERSHOOTS`,
@@ -1595,6 +1726,68 @@ function drawBlueprint() {
 
 function drawResinTelegraphs() {
   const phase = currentPhase();
+  if (phase.number === 15) {
+    const warningLanes = new Set(
+      state.resinDrips.filter((drip) => !drip.falling).map((drip) => drip.lane),
+    );
+    context.save();
+    for (let lane = 0; lane < COUNTER_DRIP_LANES.length; lane += 1) {
+      const x = COUNTER_DRIP_LANES[lane];
+      const isWarning = warningLanes.has(lane);
+      const glow = context.createLinearGradient(x, 184, x, 523);
+      glow.addColorStop(0, isWarning ? "rgba(255, 180, 70, 0.19)" : "rgba(255, 180, 70, 0.02)");
+      glow.addColorStop(1, isWarning ? "rgba(255, 180, 70, 0.08)" : "rgba(255, 180, 70, 0.025)");
+      context.fillStyle = glow;
+      context.fillRect(x - 13, 184, 26, 339);
+      context.strokeStyle = isWarning
+        ? "rgba(255, 194, 91, 0.95)"
+        : "rgba(223, 166, 91, 0.42)";
+      context.shadowColor = isWarning ? "rgba(255, 171, 56, 0.75)" : "transparent";
+      context.shadowBlur = isWarning ? 13 : 0;
+      context.lineWidth = 2;
+      context.beginPath();
+      context.moveTo(x - 13, 133);
+      context.lineTo(x - 6, 141);
+      context.lineTo(x - 10, 149);
+      context.lineTo(x + 2, 156);
+      context.lineTo(x - 1, 164);
+      context.lineTo(x + 12, 174);
+      context.stroke();
+    }
+
+    for (const drip of state.resinDrips) {
+      const fallProgress = clamp((drip.y - 205) / (520 - 205), 0, 1);
+      context.fillStyle = drip.falling
+        ? "rgba(42, 25, 12, 0.45)"
+        : "rgba(42, 25, 12, 0.2)";
+      context.beginPath();
+      context.ellipse(drip.x, 508, 7 + fallProgress * 12, 3 + fallProgress * 3, 0, 0, Math.PI * 2);
+      context.fill();
+      context.strokeStyle = "rgba(255, 195, 91, 0.46)";
+      context.lineWidth = drip.falling ? 6 : 2;
+      context.beginPath();
+      context.moveTo(drip.x, 190);
+      context.lineTo(drip.x, drip.y - 8);
+      context.stroke();
+      context.fillStyle = "#ffc65c";
+      context.shadowColor = "#ffae3d";
+      context.shadowBlur = drip.falling ? 18 : 10;
+      context.beginPath();
+      context.ellipse(
+        drip.x,
+        drip.y,
+        drip.falling ? 8 : 5,
+        drip.falling ? 13 : 7,
+        0,
+        0,
+        Math.PI * 2,
+      );
+      context.fill();
+    }
+    context.restore();
+    label("DARK SHADOW = FALL ZONE · PAUSE TO DODGE", 700, 192, "#edc27c", 10);
+    return;
+  }
   if (phase.number === 14) {
     const warningLanes = new Set(
       state.resinDrips.filter((drip) => !drip.falling).map((drip) => drip.lane),
@@ -1972,7 +2165,7 @@ function drawWall() {
 
   for (const wallPath of wallPaths) {
     wallPath.forEach((point, index) => {
-      if (phase.number === 9 && index > 0 && index < wallPath.length - 1) {
+      if ([9, 15].includes(phase.number) && index > 0 && index < wallPath.length - 1) {
         const matched = index <= state.checkpointIndex;
         context.fillStyle = matched ? "#f3bd61" : "#172522";
         context.strokeStyle = matched ? "#ffe0a0" : "#a9c9bd";
@@ -2016,6 +2209,8 @@ function drawWall() {
                               ? "TEMPORARY AMBER CRUST · OPEN EDGES REMAIN TRACEABLE"
                               : phase.number === 14
                                 ? `ZIGZAG · HULL INTEGRITY ${state.integrity}%`
+                                : phase.number === 15
+                                  ? `RESIN SHADOWS · CHECKPOINTS ${state.checkpointIndex}/3`
                     : phase.number === 8
                       ? "NARROW CORRIDOR · RELEASE AT EACH CORNER"
                       : `CHECKPOINTS ${state.checkpointIndex}/6 · TENSION ${Math.round(state.tension)}%`,
@@ -2280,7 +2475,7 @@ function drawActivationPips() {
 
 function drawConveyor() {
   const direction = state.beltReversed ? -1 : 1;
-  if ([3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14].includes(currentPhase().number)) {
+  if ([3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15].includes(currentPhase().number)) {
     drawActivationPips();
     drawBelt(680, 572, 210, direction, `BELT A · ${direction > 0 ? "→" : "←"}`);
     drawBelt(912, 572, 210, -direction, `BELT B · ${direction > 0 ? "←" : "→"}`);
@@ -2312,6 +2507,8 @@ function drawHud() {
           ? "NODE INTEGRITY LOST"
           : phase.number === 14
             ? "HULL INTEGRITY LOST"
+            : phase.number === 15
+              ? "RESIN SHADOW IMPACT"
           : "LINKAGE OVERLOAD"
       : state.won
         ? "TRACE COMPLETE"
@@ -2341,7 +2538,9 @@ function drawHud() {
                                 ? "PROTECT THE BLUEPRINT NODE"
                                 : phase.number === 13
                                   ? "ROUTE AROUND TEMPORARY CRUSTS"
-                                  : "PROTECT HULL INTEGRITY DURING DRIPS",
+                                  : phase.number === 14
+                                    ? "PROTECT HULL INTEGRITY DURING DRIPS"
+                                    : "USE THE REVERSAL TO SHORTCUT CHECKPOINTS",
     72,
     99,
   );
@@ -2435,7 +2634,9 @@ function drawHud() {
                                 ? "Protect the moving node · reverse at activation 3 · keep integrity above zero"
                                 : phase.number === 13
                                   ? "Route around hardened wall resin until it thaws · paired belts flip every 3"
-                                  : "Release during glowing drip warnings to protect hull integrity · paired belts flip every 3",
+                                  : phase.number === 14
+                                    ? "Release during glowing drip warnings to protect hull integrity · paired belts flip every 3"
+                                    : "Shortcut checkpoints on every third activation · dodge falling resin shadows",
     72,
     642,
   );
@@ -2448,6 +2649,7 @@ function render() {
   updateResinDrips();
   updateCrustedBlocks();
   updateZigzagDrips();
+  updateCounterCurrentDrips();
   drawBackground();
   drawBlueprint();
   drawWall();
@@ -2464,6 +2666,7 @@ canvas.addEventListener("pointerdown", (event) => {
     canvas.setPointerCapture(event.pointerId);
     beginActivation();
     movePointer(point);
+    useCounterCurrentShortcut();
   }
 });
 
@@ -2513,6 +2716,7 @@ window.addEventListener("keydown", (event) => {
     event.preventDefault();
     if (!event.repeat) {
       beginActivation();
+      useCounterCurrentShortcut();
       if (currentPhase().number === 9) samplePointer();
     }
     return;
