@@ -66,6 +66,13 @@ const LATCH_SPLATTER_FIRST_DELAY_MS = 1600;
 const LATCH_SPLATTER_WARNING_MS = 1000;
 const LATCH_SPLATTER_INTERVAL_MS = 6500;
 const LATCH_SPLATTER_SPEED = 58;
+const PENDULUM_SCALE = 3;
+const PENDULUM_FIRST_DRIP_MS = 1700;
+const PENDULUM_DRIP_INTERVAL_MS = 2900;
+const PENDULUM_DRIP_SPEED = 80;
+const PENDULUM_DRIP_DAMAGE = 35;
+const PENDULUM_DRIP_LANES = [1080, 1015, 955, 880];
+const PENDULUM_WARNING_DURATIONS = [1200, 900, 1450, 1000];
 const CRUSTED_PERIMETER = [
   { edge: "upper", x: 820, y: 240 },
   { edge: "right", x: 920, y: 360 },
@@ -315,6 +322,21 @@ const PHASES = [
     wallTolerance: 28,
     completionThreshold: 0.9,
   },
+  {
+    number: 17,
+    name: "Pendulum Reach",
+    inputPath: [
+      { x: 325, y: 330 },
+      { x: 345, y: 340 },
+      { x: 365, y: 325 },
+      { x: 385, y: 360 },
+      { x: 405, y: 335 },
+      { x: 395, y: 385 },
+    ],
+    inputTolerance: 9,
+    wallTolerance: 28,
+    completionThreshold: 0.9,
+  },
 ];
 
 const state = {
@@ -375,6 +397,7 @@ function currentInputPath() {
 }
 
 function currentScale() {
+  if (currentPhase().number === 17) return PENDULUM_SCALE;
   return [3, 7, 10].includes(currentPhase().number)
     ? SCALE_MULTIPLIERS[state.scaleIndex]
     : SCALE;
@@ -523,7 +546,7 @@ function phaseComplete() {
       progress() >= phase.completionThreshold
     );
   }
-  if (phase.number === 14) {
+  if ([14, 17].includes(phase.number)) {
     return (
       state.activations >= 3 &&
       state.integrity > 0 &&
@@ -731,6 +754,8 @@ function beginActivation() {
           ? "Activation 3: both belts reversed and the blueprint node is moving away from the drip lane."
           : `Activation ${state.activations}: both belts reversed; the node is moving toward the drip lane.`,
       );
+    } else if (currentPhase().number === 17) {
+      setStatus(`Activation ${state.activations}: both flanking belts reversed. Watch the active trace corridor.`);
     } else if ([3, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16].includes(currentPhase().number)) {
       setStatus(`Activation ${state.activations}: both adjacent belts reversed. All three pips lit.`);
     } else {
@@ -1002,6 +1027,56 @@ function updateZigzagDrips() {
   state.resinDrips = activeDrops;
 }
 
+function updatePendulumDrips() {
+  if (currentPhase().number !== 17 || !state.tutorialLocked || state.won || state.lost) return;
+
+  const now = performance.now();
+  if (!state.nextDripAt) state.nextDripAt = now + PENDULUM_FIRST_DRIP_MS;
+  if (now >= state.nextDripAt) {
+    const lane = state.nextDripLane;
+    state.resinDrips.push({
+      lane,
+      x: PENDULUM_DRIP_LANES[lane],
+      y: 205,
+      startedAt: now,
+      warningDuration: PENDULUM_WARNING_DURATIONS[lane],
+      falling: false,
+      hitStylus: false,
+    });
+    state.nextDripLane = (lane + 1) % PENDULUM_DRIP_LANES.length;
+    state.nextDripAt = now + PENDULUM_DRIP_INTERVAL_MS;
+    setStatus(`Crack ${lane + 1} is glowing. Release the stylus before its drip crosses the high-scale trace.`);
+  }
+
+  const activeDrops = [];
+  const stylus = state.active ? project(state.pointer) : null;
+  for (const drip of state.resinDrips) {
+    const elapsed = now - drip.startedAt;
+    drip.falling = elapsed >= drip.warningDuration;
+    drip.y = drip.falling
+      ? 205 + ((elapsed - drip.warningDuration) / 1000) * PENDULUM_DRIP_SPEED
+      : 205;
+    if (drip.y > 520) continue;
+    activeDrops.push(drip);
+
+    if (
+      state.active &&
+      drip.falling &&
+      !drip.hitStylus &&
+      Math.hypot(stylus.x - drip.x, stylus.y - drip.y) <= RESIN_DRIP_RADIUS + 8
+    ) {
+      drip.hitStylus = true;
+      state.integrity = clamp(state.integrity - PENDULUM_DRIP_DAMAGE, 0, 100);
+      if (state.integrity === 0) {
+        losePhase();
+        return;
+      }
+      setStatus(`Resin struck the active stylus. Hull integrity ${state.integrity}%; release activation during the next fall.`);
+    }
+  }
+  state.resinDrips = activeDrops;
+}
+
 function updateCounterCurrentDrips() {
   if (currentPhase().number !== 15 || !state.tutorialLocked || state.won || state.lost) return;
 
@@ -1103,6 +1178,15 @@ function losePhase() {
       "<li>Retry Phase 15 and keep the stylus inactive when a resin shadow darkens.</li><li>Use every third-activation reversal to shortcut to the next checkpoint.</li>";
     dialogAction.textContent = "Retry Phase 15";
     setStatus("Falling resin struck the active stylus. Phase 15 failed.");
+  } else if (currentPhase().number === 17) {
+    dialogEyebrow.textContent = "HULL INTEGRITY LOST";
+    dialogTitle.textContent = "Pendulum reach overwhelmed";
+    dialogCopy.textContent =
+      "Repeated resin drips struck the active high-scale stylus. Read each crack warning and release before the drop crosses the projected corridor.";
+    dialogInstructions.innerHTML =
+      "<li>Restart Phase 17 with full hull integrity.</li><li>Pause tracing while the warned lane is falling, then resume with small blueprint nudges.</li>";
+    dialogAction.textContent = "Retry Phase 17";
+    setStatus("Hull integrity depleted by pendulum drips. Phase 17 failed.");
   } else {
     dialogEyebrow.textContent = "LINKAGE OVERLOAD";
     dialogTitle.textContent = "Tension maxed out";
@@ -1279,12 +1363,18 @@ function finishPhase() {
       "You used the opposing belts to shortcut through the checkpoints, dodged the resin shadows, and finished the wall trace.";
     dialogInstructions.innerHTML =
       "<li>All fifteen calibration phases are complete.</li><li>Replay Phase 15 to practice the counter-current timing.</li>";
-  } else {
+  } else if (phase.number === 16) {
     dialogTitle.textContent = "Amber latch secured";
     dialogCopy.textContent =
       "You latched the linkage at the right time, counted node locks toward each conveyor reversal, traced the hourglass around hardening splatters, and released the node to finish.";
     dialogInstructions.innerHTML =
-      "<li>All sixteen calibration phases are complete.</li><li>Replay Phase 16 to practice the latch and splatter timing.</li>";
+      "<li>Continue to Pendulum Reach to master high-scale tracing under active drips.</li><li>Replay Phase 16 to practice the latch and splatter timing.</li>";
+  } else {
+    dialogTitle.textContent = "Pendulum reach mastered";
+    dialogCopy.textContent =
+      "You steered small blueprint nudges across the wide wall at 3× scale, kept falling resin off the active trace, and reversed both flanking belts on the three-activation beat.";
+    dialogInstructions.innerHTML =
+      "<li>All seventeen calibration phases are complete.</li><li>Replay Phase 17 to practice the high-scale drip timing.</li>";
   }
   dialogAction.textContent = phase.number < PHASES.length
     ? `Continue to Phase ${phase.number + 1}`
@@ -1419,6 +1509,11 @@ function showTutorial() {
       "Trace the closed hourglass around temporary hardening wall splatters. Locking the linkage node pauses its stylus and consumes one activation toward the conveyor reversal beat.";
     dialogInstructions.innerHTML =
       "<li>Press N or use the node button to latch the stylus safely; unlocking it resumes tracing without consuming an activation.</li><li>Each node lock counts toward the third-activation reversal, which flips both adjacent conveyors.</li><li>Route around hardened splatters until they thaw, then complete the hourglass trace.</li>";
+  } else if (phase.number === 17) {
+    dialogCopy.textContent =
+      "At 3× scale, small blueprint nudges sweep the wall stylus across a wide cavern. Read each glowing crack and keep falling resin off the active trace corridor.";
+    dialogInstructions.innerHTML =
+      "<li>Use short mouse or arrow-key nudges; the high-scale ratio is fixed at 3×.</li><li>Release the mouse or Space activation before a warned drip crosses the wall trace; impacts drain hull integrity.</li><li>Every third activation reverses both flanking belts.</li>";
   } else if (phase.number === 8) {
     dialogCopy.textContent =
       "Follow the tight projected corridor one short activation burst at a time. Release at every corner before starting the next segment.";
@@ -1538,6 +1633,7 @@ function lockTutorial() {
   if (phase.number === 14) state.nextDripAt = performance.now() + ZIGZAG_FIRST_DRIP_MS;
   if (phase.number === 15) state.nextDripAt = performance.now() + COUNTER_FIRST_DRIP_MS;
   if (phase.number === 16) state.nextDripAt = performance.now() + LATCH_SPLATTER_FIRST_DELAY_MS;
+  if (phase.number === 17) state.nextDripAt = performance.now() + PENDULUM_FIRST_DRIP_MS;
   setStatus(
     phase.number === 1
       ? "Tutorial locked. Trace the straight blueprint line onto the wall."
@@ -1569,7 +1665,9 @@ function lockTutorial() {
                                 ? "Trace the zigzag; release during glowing drip warnings to protect hull integrity."
                                 : phase.number === 15
                                   ? "Trace ordered checkpoints; the third-activation reversal shortcuts to the next."
-                                  : "Latch the node to pause safely and count an activation toward reversal.",
+                                  : phase.number === 16
+                                    ? "Latch the node to pause safely and count an activation toward reversal."
+                                    : `High-scale ratio ${PENDULUM_SCALE.toFixed(1)}×. Pause your active trace through warned drips; both flanking belts reverse every third activation.`,
   );
 }
 
@@ -1817,6 +1915,8 @@ function drawBlueprint() {
       state.nodeLatched ? "#f3bd61" : "#edc27c",
       9,
     );
+  } else if (phase.number === 17) {
+    label("FIXED 3× SCALE · SMALL NUDGES SPAN THE WALL", 75, 462, "#edc27c", 9);
   }
   label(
     phase.number === 1
@@ -1847,6 +1947,8 @@ function drawBlueprint() {
                       ? `COUNTER-CURRENT · CHECKPOINTS ${state.checkpointIndex}/3`
                     : phase.number === 16
                       ? "HOURGLASS · TRACE OPEN ARMS AROUND AMBER SPLATTERS"
+                      : phase.number === 17
+                        ? "PENDULUM TRACE · 3× REACH · PAUSE FOR DRIPS"
                   : phase.number === 8
                     ? "SHORT BURSTS · STOP AT EACH CORNER"
                     : `CHECKPOINTS ${state.checkpointIndex}/6 · RECOVER WALL OVERSHOOTS`,
@@ -1859,6 +1961,62 @@ function drawBlueprint() {
 
 function drawResinTelegraphs() {
   const phase = currentPhase();
+  if (phase.number === 17) {
+    const warningLanes = new Set(
+      state.resinDrips.filter((drip) => !drip.falling).map((drip) => drip.lane),
+    );
+    context.save();
+    for (let lane = 0; lane < PENDULUM_DRIP_LANES.length; lane += 1) {
+      const x = PENDULUM_DRIP_LANES[lane];
+      const isWarning = warningLanes.has(lane) || (state.resinDrips.length === 0 && lane === state.nextDripLane);
+      const glow = context.createLinearGradient(x, 184, x, 523);
+      glow.addColorStop(0, isWarning ? "rgba(255, 180, 70, 0.2)" : "rgba(255, 180, 70, 0.025)");
+      glow.addColorStop(0.5, isWarning ? "rgba(255, 177, 61, 0.09)" : "rgba(255, 177, 61, 0.012)");
+      glow.addColorStop(1, isWarning ? "rgba(255, 180, 70, 0.08)" : "rgba(255, 180, 70, 0.025)");
+      context.fillStyle = glow;
+      context.fillRect(x - 14, 184, 28, 339);
+      context.strokeStyle = isWarning
+        ? "rgba(255, 194, 91, 0.95)"
+        : "rgba(223, 166, 91, 0.42)";
+      context.shadowColor = isWarning ? "rgba(255, 171, 56, 0.75)" : "transparent";
+      context.shadowBlur = isWarning ? 14 : 0;
+      context.lineWidth = 2;
+      context.beginPath();
+      context.moveTo(x - 13, 133);
+      context.lineTo(x - 6, 141);
+      context.lineTo(x - 10, 149);
+      context.lineTo(x + 2, 156);
+      context.lineTo(x - 1, 164);
+      context.lineTo(x + 12, 174);
+      context.stroke();
+    }
+
+    for (const drip of state.resinDrips) {
+      context.strokeStyle = "rgba(255, 195, 91, 0.46)";
+      context.lineWidth = drip.falling ? 6 : 2;
+      context.beginPath();
+      context.moveTo(drip.x, 190);
+      context.lineTo(drip.x, drip.y - 8);
+      context.stroke();
+      context.fillStyle = "#ffc65c";
+      context.shadowColor = "#ffae3d";
+      context.shadowBlur = drip.falling ? 18 : 10;
+      context.beginPath();
+      context.ellipse(
+        drip.x,
+        drip.y,
+        drip.falling ? 8 : 5,
+        drip.falling ? 13 : 7,
+        0,
+        0,
+        Math.PI * 2,
+      );
+      context.fill();
+    }
+    context.restore();
+    label("3× REACH · GLOWING CRACK = DRIP ACROSS TRACE", 710, 192, "#edc27c", 10);
+    return;
+  }
   if (phase.number === 16) {
     const warningDrip = state.resinDrips.find((drip) => !drip.falling);
     const warningLane = warningDrip ? warningDrip.lane : -1;
@@ -2400,6 +2558,8 @@ function drawWall() {
                                   ? `RESIN SHADOWS · CHECKPOINTS ${state.checkpointIndex}/3`
                                   : phase.number === 16
                                     ? `${state.nodeLatched ? "NODE LATCHED" : "NODE FREE"} · HARDENED SPLATTERS BLOCK TRACE`
+                                      : phase.number === 17
+                                        ? `PENDULUM REACH · HULL INTEGRITY ${state.integrity}% · ${currentScale().toFixed(1)}×`
                     : phase.number === 8
                       ? "NARROW CORRIDOR · RELEASE AT EACH CORNER"
                       : `CHECKPOINTS ${state.checkpointIndex}/6 · TENSION ${Math.round(state.tension)}%`,
@@ -2602,6 +2762,8 @@ function drawLinkage() {
         ? `ZONE ${state.scaleIndex === 0 ? "A" : "B"} · ${currentScale().toFixed(1)}× · T TO SWAP`
         : phase.number === 9
           ? `TENSION ${Math.round(state.tension)}% · RECOVER OVERSHOOTS`
+          : phase.number === 17
+            ? `HIGH-SCALE LINKAGE · ${currentScale().toFixed(1)}×`
           : `2-NODE LINKAGE · ${currentScale().toFixed(1)}×`,
     446,
     286,
@@ -2674,7 +2836,7 @@ function drawActivationPips() {
 
 function drawConveyor() {
   const direction = state.beltReversed ? -1 : 1;
-  if ([3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16].includes(currentPhase().number)) {
+  if ([3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17].includes(currentPhase().number)) {
     drawActivationPips();
     drawBelt(680, 572, 210, direction, `BELT A · ${direction > 0 ? "→" : "←"}`);
     drawBelt(912, 572, 210, -direction, `BELT B · ${direction > 0 ? "←" : "→"}`);
@@ -2783,7 +2945,7 @@ function drawHud() {
     context.roundRect(922, 154, 192 * (state.tension / 100), 8, 4);
     context.fill();
   }
-  if ([12, 14].includes(phase.number)) {
+  if ([12, 14, 17].includes(phase.number)) {
     const integrityColor = state.integrity <= 35 ? "#ff6258" : "#f3bd61";
     label(
       `${phase.number === 12 ? "NODE" : "HULL"} INTEGRITY ${state.integrity}%`,
