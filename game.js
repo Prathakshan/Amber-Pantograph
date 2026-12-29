@@ -25,6 +25,8 @@ const PIVOT_Y = 360;
 const SCALE = 2;
 const SCALE_MULTIPLIERS = [1.5, 2.5];
 const COVERAGE_SAMPLES = 80;
+const TRACE_DECAY_GRACE_MS = 550;
+const TRACE_DECAY_INTERVAL_MS = 140;
 const BLUEPRINT_BOUNDS = { left: 255, right: 425, top: 285, bottom: 435 };
 const CAVERN_BOUNDS = { left: 670, right: 1120, top: 240, bottom: 495 };
 const PHASES = [
@@ -106,6 +108,26 @@ const PHASES = [
     wallTolerance: 34,
     completionThreshold: 0.88,
   },
+  {
+    number: 7,
+    name: "Twin Loops",
+    inputPath: [
+      { x: 350, y: 360 },
+      { x: 380, y: 330 },
+      { x: 350, y: 305 },
+      { x: 320, y: 330 },
+      { x: 350, y: 360 },
+      { x: 380, y: 390 },
+      { x: 350, y: 415 },
+      { x: 320, y: 390 },
+      { x: 350, y: 360 },
+    ],
+    scaleZoneSequence: [0, 0, 0, 0, 1, 1, 1, 1],
+    wallCrossing: { x: 860, y: 360 },
+    inputTolerance: 14,
+    wallTolerance: 28,
+    completionThreshold: 0.88,
+  },
 ];
 
 const state = {
@@ -115,6 +137,11 @@ const state = {
   scaleIndex: 0,
   scaleChanged: false,
   activeNode: 0,
+  lastTraceMoveAt: 0,
+  lastDecayAt: 0,
+  lastCoveredSegment: 0,
+  lastCoveredIndex: 0,
+  traceDecaying: false,
   tutorialLocked: false,
   active: false,
   won: false,
@@ -137,11 +164,21 @@ function currentPhase() {
 }
 
 function currentScale() {
-  return currentPhase().number === 3 ? SCALE_MULTIPLIERS[state.scaleIndex] : SCALE;
+  return [3, 7].includes(currentPhase().number)
+    ? SCALE_MULTIPLIERS[state.scaleIndex]
+    : SCALE;
 }
 
-function currentPivot() {
-  if (currentPhase().number !== 4) return { x: PIVOT_X, y: PIVOT_Y };
+function currentPivot(scale = currentScale()) {
+  const phase = currentPhase();
+  if (phase.number === 7) {
+    const crossing = phase.inputPath[0];
+    return {
+      x: (phase.wallCrossing.x + scale * crossing.x) / (1 + scale),
+      y: (phase.wallCrossing.y + scale * crossing.y) / (1 + scale),
+    };
+  }
+  if (phase.number !== 4) return { x: PIVOT_X, y: PIVOT_Y };
   const elapsed = (performance.now() - state.driftEpoch) / 1000;
   return {
     x: PIVOT_X + Math.sin(elapsed * 0.65) * 8,
@@ -165,7 +202,7 @@ function toCanvasPoint(event) {
   };
 }
 
-function project(point, scale = currentScale(), pivot = currentPivot()) {
+function project(point, scale = currentScale(), pivot = currentPivot(scale)) {
   return {
     x: pivot.x - scale * (point.x - pivot.x),
     y: pivot.y - scale * (point.y - pivot.y),
@@ -197,7 +234,27 @@ function nearestPathSegment(point) {
       Math.abs(distance - nearest.distance) < 0.001 &&
       phase.nodeSequence[index] === state.activeNode &&
       phase.nodeSequence[nearest.segment] !== state.activeNode;
-    if (!nearest || distance < nearest.distance || tiedNodePrefersCandidate) {
+    const previousSegment = state.previousSample ? state.previousSample.segment : null;
+    const tiedTracePrefersCandidate =
+      phase.number === 7 &&
+      nearest &&
+      Math.abs(distance - nearest.distance) < 0.001 &&
+      previousSegment !== null &&
+      Math.abs(index - previousSegment) === 1 &&
+      Math.abs(nearest.segment - previousSegment) !== 1;
+    const tiedZonePrefersCandidate =
+      phase.number === 7 &&
+      nearest &&
+      Math.abs(distance - nearest.distance) < 0.001 &&
+      phase.scaleZoneSequence[index] === state.scaleIndex &&
+      phase.scaleZoneSequence[nearest.segment] !== state.scaleIndex;
+    if (
+      !nearest ||
+      distance < nearest.distance ||
+      tiedNodePrefersCandidate ||
+      tiedTracePrefersCandidate ||
+      tiedZonePrefersCandidate
+    ) {
       nearest = { segment: index, t, distance };
     }
   }
@@ -207,6 +264,13 @@ function nearestPathSegment(point) {
 
 function progress() {
   let covered = 0;
+  if (currentPhase().number === 7) {
+    for (let index = 0; index < currentPhase().scaleZoneSequence.length; index += 1) {
+      const zone = currentPhase().scaleZoneSequence[index];
+      for (const sample of state.coverageByScale[zone][index]) covered += sample;
+    }
+    return covered / (currentPhase().scaleZoneSequence.length * COVERAGE_SAMPLES);
+  }
   for (const segment of state.coverage) {
     for (const sample of segment) covered += sample;
   }
@@ -225,6 +289,11 @@ function phaseComplete() {
     return (
       state.checkpointIndex === phase.inputPath.length - 2 &&
       state.coverage.every((segment) => segmentProgress(segment) >= phase.completionThreshold)
+    );
+  }
+  if (phase.number === 7) {
+    return phase.scaleZoneSequence.every((zone, index) =>
+      segmentProgress(state.coverageByScale[zone][index]) >= phase.completionThreshold,
     );
   }
   if (phase.number !== 3) return progress() >= phase.completionThreshold;
@@ -258,6 +327,15 @@ function samplePointer() {
     state.previousSample = null;
     state.traceBreak = true;
     setStatus(`Switch to linkage node ${phase.nodeSequence[nearest.segment] === 0 ? "A" : "B"} to trace this segment.`);
+    return;
+  }
+
+  if (phase.number === 7 && phase.scaleZoneSequence[nearest.segment] !== state.scaleIndex) {
+    state.previousSample = null;
+    state.traceBreak = true;
+    setStatus(
+      `Switch to Zone ${phase.scaleZoneSequence[nearest.segment] === 0 ? "A" : "B"} to trace this loop.`,
+    );
     return;
   }
 
@@ -300,6 +378,12 @@ function samplePointer() {
     return;
   }
   state.overshooting = false;
+  if (phase.number === 7) {
+    if (state.traceDecaying) setStatus("Steady tracing restored. Wall progress is stable.");
+    state.traceDecaying = false;
+    state.lastTraceMoveAt = performance.now();
+    state.lastDecayAt = 0;
+  }
 
   const previous = state.previousSample;
   if (!previous) {
@@ -314,6 +398,14 @@ function samplePointer() {
     setCoverage(nearest.segment, 1, nearest.t);
   }
   state.previousSample = { segment: nearest.segment, t: nearest.t };
+  if (phase.number === 7) {
+    state.lastCoveredSegment = nearest.segment;
+    state.lastCoveredIndex = clamp(
+      Math.round(nearest.t * (COVERAGE_SAMPLES - 1)),
+      0,
+      COVERAGE_SAMPLES - 1,
+    );
+  }
 
   const last = state.trace[state.trace.length - 1];
   if (!last || Math.hypot(last.x - output.x, last.y - output.y) > 2) {
@@ -331,16 +423,58 @@ function beginActivation() {
   state.traceBreak = true;
   state.activations += 1;
   state.activationPips = state.activations % 3 || 3;
+  if (currentPhase().number === 7) {
+    state.traceDecaying = false;
+    state.lastTraceMoveAt = performance.now();
+    state.lastDecayAt = 0;
+  }
 
   if (state.activations % 3 === 0) {
     state.beltReversed = !state.beltReversed;
-    if ([3, 5, 6].includes(currentPhase().number)) {
+    if ([3, 5, 6, 7].includes(currentPhase().number)) {
       setStatus(`Activation ${state.activations}: both adjacent belts reversed. All three pips lit.`);
     } else {
       setStatus(`Activation ${state.activations}: the idle conveyor reversed direction.`);
     }
   } else {
-    setStatus(`Pantograph activated (${state.activations}). Trace the miniature line.`);
+    setStatus(
+      currentPhase().number === 7
+        ? `Pantograph activated (${state.activations}). Keep a steady pace through the loops.`
+        : `Pantograph activated (${state.activations}). Trace the miniature line.`,
+    );
+  }
+}
+
+function updateTraceDecay() {
+  if (currentPhase().number !== 7 || !state.active || state.won) {
+    state.lastDecayAt = 0;
+    return;
+  }
+
+  const now = performance.now();
+  if (now - state.lastTraceMoveAt <= TRACE_DECAY_GRACE_MS) return;
+  if (!state.lastDecayAt) state.lastDecayAt = now;
+  if (now - state.lastDecayAt < TRACE_DECAY_INTERVAL_MS) return;
+  state.lastDecayAt = now;
+
+  const segment = state.coverage[state.lastCoveredSegment];
+  const center = state.lastCoveredIndex;
+  for (let offset = 0; offset < segment.length; offset += 1) {
+    const candidates = offset === 0 ? [center] : [center - offset, center + offset];
+    const index = candidates.find((candidate) =>
+      candidate >= 0 && candidate < segment.length && segment[candidate],
+    );
+    if (index === undefined) continue;
+    segment[index] = 0;
+    if (state.trace.length > 0) state.trace.pop();
+    state.traceBreak = true;
+    if (!state.traceDecaying) {
+      state.traceDecaying = true;
+      setStatus(
+        `Tracing paused. ${Math.round(progress() * 100)}% wall coverage remains; keep moving before it hardens away.`,
+      );
+    }
+    break;
   }
 }
 
@@ -385,12 +519,18 @@ function finishPhase() {
       "You traced the rounded triangle, read the inactive resin warnings, and tracked the three-pip belt cycle.";
     dialogInstructions.innerHTML =
       "<li>Continue to Node Swap to learn active linkage handoffs.</li><li>Or restart Phase 5 to practice the warning-glow trace again.</li>";
-  } else {
+  } else if (phase.number === 6) {
     dialogTitle.textContent = "Linkage bridged";
     dialogCopy.textContent =
       "You switched between linkage nodes, kept each arm attached to the fossilized pivot, and traced the offset blueprint.";
     dialogInstructions.innerHTML =
-      "<li>All six phases are complete.</li><li>Replay Phase 6 to practice the node handoffs again.</li>";
+      "<li>Continue to Twin Loops to trace through two scaling zones.</li><li>Or replay Phase 6 to practice the node handoffs again.</li>";
+  } else {
+    dialogTitle.textContent = "Twin loops traced";
+    dialogCopy.textContent =
+      "You closed both figure-eight loops across the two scale zones while keeping the wall trace moving.";
+    dialogInstructions.innerHTML =
+      "<li>All seven phases are complete.</li><li>Replay Phase 7 to practice the twin-loop trace again.</li>";
   }
   dialogAction.textContent = phase.number < PHASES.length
     ? `Continue to Phase ${phase.number + 1}`
@@ -411,6 +551,11 @@ function showTutorial() {
   state.scaleIndex = 0;
   state.scaleChanged = false;
   state.activeNode = 0;
+  state.lastTraceMoveAt = 0;
+  state.lastDecayAt = 0;
+  state.lastCoveredSegment = 0;
+  state.lastCoveredIndex = 0;
+  state.traceDecaying = false;
   state.checkpointIndex = 0;
   state.driftEpoch = performance.now();
   state.overshooting = false;
@@ -418,7 +563,7 @@ function showTutorial() {
   state.pointer = { ...phase.inputPath[0] };
   const freshCoverage = () =>
     phase.inputPath.slice(1).map(() => new Uint8Array(COVERAGE_SAMPLES));
-  if (phase.number === 3) {
+  if ([3, 7].includes(phase.number)) {
     state.coverageByScale = SCALE_MULTIPLIERS.map(() => freshCoverage());
     state.traceByScale = SCALE_MULTIPLIERS.map(() => []);
     state.coverage = state.coverageByScale[state.scaleIndex];
@@ -459,13 +604,18 @@ function showTutorial() {
       "Ceiling cracks and amber glows mark where resin drips could fall, but every drip is inactive. Trace the rounded triangle and watch the three-pip belt counter.";
     dialogInstructions.innerHTML =
       "<li><strong>Trace:</strong> drag around the complete triangle with the mouse, or hold Space and use the arrows.</li><li>The amber warning glows are visual telegraphs only; no drips are active.</li><li>Three filled pips reverse both adjacent belts, then the cycle begins again.</li>";
-  } else {
+  } else if (phase.number === 6) {
     dialogCopy.textContent =
       "Trace the offset blueprint by switching between linkage nodes A and B at each bend. The arm stays clamped to the fossilized pivot, and every third activation reverses both side conveyors.";
     dialogInstructions.innerHTML =
       "<li><strong>Node swap:</strong> press N or use the node button to switch A/B while tracing.</li><li>Each segment requires its marked node; the arm cannot extend beyond its pivot reach.</li><li>Three filled pips reverse both adjacent conveyors.</li>";
+  } else {
+    dialogCopy.textContent =
+      "Trace the closed figure-eight across two pantograph scaling zones. Keep moving while the stylus is active: pauses let the wall progress harden away.";
+    dialogInstructions.innerHTML =
+      "<li><strong>Trace:</strong> drag with the mouse or hold Space and use the arrows to follow the figure-eight.</li><li><strong>Zones:</strong> trace the upper loop in Zone A at 1.5×, then press T at the crossing for Zone B at 2.5×.</li><li>Keep a steady pace; pauses during an active trace let wall progress decay. Both side conveyors reverse every third activation.</li>";
   }
-  scaleToggle.hidden = phase.number !== 3;
+  scaleToggle.hidden = ![3, 7].includes(phase.number);
   nodeToggle.hidden = phase.number !== 6;
   updateScaleControl();
   updateNodeControl();
@@ -476,12 +626,19 @@ function showTutorial() {
 
 function updateScaleControl() {
   const multiplier = currentScale();
+  if (currentPhase().number === 7) {
+    const zoneName = state.scaleIndex === 0 ? "A" : "B";
+    scaleToggle.textContent = `Zone ${zoneName} · ${multiplier.toFixed(1)}× · T to swap`;
+    scaleToggle.setAttribute("aria-label", `Zone ${zoneName} active at ${multiplier.toFixed(1)} times. Activate to switch zones.`);
+    return;
+  }
   scaleToggle.textContent = `Scale ${multiplier.toFixed(1)}× · T to toggle`;
   scaleToggle.setAttribute("aria-label", `Current scale ${multiplier.toFixed(1)} times. Activate to switch scale.`);
 }
 
 function toggleScale() {
-  if (currentPhase().number !== 3 || state.won) return;
+  const phase = currentPhase();
+  if (![3, 7].includes(phase.number) || state.won) return;
   state.scaleIndex = (state.scaleIndex + 1) % SCALE_MULTIPLIERS.length;
   state.scaleChanged = true;
   state.coverage = state.coverageByScale[state.scaleIndex];
@@ -490,7 +647,11 @@ function toggleScale() {
   state.traceBreak = true;
   state.overshooting = false;
   updateScaleControl();
-  setStatus(`Scale set to ${currentScale().toFixed(1)}×. Keep the wall stylus inside the cavern bounds.`);
+  setStatus(
+    phase.number === 7
+      ? `Zone ${state.scaleIndex === 0 ? "A" : "B"} active at ${currentScale().toFixed(1)}×. Keep tracing steadily.`
+      : `Scale set to ${currentScale().toFixed(1)}×. Keep the wall stylus inside the cavern bounds.`,
+  );
   if (state.active) samplePointer();
 }
 
@@ -525,7 +686,9 @@ function lockTutorial() {
             ? "Pivot drifting. Match checkpoints 1, 2, and 3 in order to unlock the final wall stroke."
             : phase.number === 5
               ? "Resin warnings are inactive. Watch the three pips before the harmless belts reverse."
-              : "Node A active. Switch nodes at each offset bend; the paired conveyors reverse every third activation.",
+                : phase.number === 6
+                  ? "Node A active. Switch nodes at each offset bend; the paired conveyors reverse every third activation."
+                  : "Zone A active. Keep tracing steadily and press T at the crossing to switch scaling zones.",
   );
 }
 
@@ -693,8 +856,20 @@ function drawBlueprint() {
   context.lineJoin = "round";
   context.strokeStyle = "rgba(136, 213, 229, 0.78)";
   context.lineWidth = 4;
-  drawPolyline(path);
-  context.stroke();
+  if (phase.number === 7) {
+    for (let index = 0; index < phase.scaleZoneSequence.length; index += 1) {
+      context.strokeStyle = phase.scaleZoneSequence[index] === 0
+        ? "rgba(136, 213, 229, 0.9)"
+        : "rgba(255, 191, 88, 0.9)";
+      context.beginPath();
+      context.moveTo(path[index].x, path[index].y);
+      context.lineTo(path[index + 1].x, path[index + 1].y);
+      context.stroke();
+    }
+  } else {
+    drawPolyline(path);
+    context.stroke();
+  }
   context.restore();
 
   if (phase.number === 4) {
@@ -734,11 +909,15 @@ function drawBlueprint() {
           ? "FOLLOW BOTH V-ARMS"
           : phase.number === 4
             ? `CHECKPOINTS ${state.checkpointIndex}/3 · FEATHER STEADILY`
-            : "TRACE THE ROUNDED TRIANGLE",
+            : phase.number === 5
+              ? "TRACE THE ROUNDED TRIANGLE"
+              : phase.number === 6
+                ? "NODE A/B SWITCH AT EACH OFFSET BEND"
+                : "ZONE A: UPPER · ZONE B: LOWER · SWAP AT CROSSING",
     74,
     496,
     "#88b9c0",
-    12,
+    phase.number === 7 ? 10 : 12,
   );
 }
 
@@ -783,6 +962,16 @@ function drawWall() {
   const phase = currentPhase();
   const pivot = currentPivot();
   const path = phase.inputPath.map((point) => project(point, currentScale(), pivot));
+  const wallPaths = phase.number === 7
+    ? [
+        phase.inputPath.slice(0, 5).map((point) =>
+          project(point, SCALE_MULTIPLIERS[0], currentPivot(SCALE_MULTIPLIERS[0])),
+        ),
+        phase.inputPath.slice(4).map((point) =>
+          project(point, SCALE_MULTIPLIERS[1], currentPivot(SCALE_MULTIPLIERS[1])),
+        ),
+      ]
+    : [path];
   drawPanel(646, 202, 500, 326, "rgba(63, 55, 39, 0.78)", "rgba(243, 183, 79, 0.42)");
   context.save();
   context.beginPath();
@@ -846,23 +1035,31 @@ function drawWall() {
     drawPolyline(path.slice(-2));
     context.stroke();
   } else {
-    context.strokeStyle = "rgba(255, 219, 143, 0.09)";
-    context.lineWidth = phase.wallTolerance * 2;
-    drawPolyline(path);
-    context.stroke();
-    context.setLineDash([8, 9]);
-    context.strokeStyle = "rgba(255, 219, 143, 0.64)";
-    context.lineWidth = 4;
-    drawPolyline(path);
-    context.stroke();
+    wallPaths.forEach((wallPath, index) => {
+      context.strokeStyle = phase.number === 7
+        ? index === 0 ? "rgba(136, 213, 229, 0.12)" : "rgba(255, 191, 88, 0.12)"
+        : "rgba(255, 219, 143, 0.09)";
+      context.lineWidth = phase.wallTolerance * 2;
+      drawPolyline(wallPath);
+      context.stroke();
+      context.setLineDash([8, 9]);
+      context.strokeStyle = phase.number === 7
+        ? index === 0 ? "rgba(136, 213, 229, 0.68)" : "rgba(255, 191, 88, 0.68)"
+        : "rgba(255, 219, 143, 0.64)";
+      context.lineWidth = 4;
+      drawPolyline(wallPath);
+      context.stroke();
+    });
   }
   context.restore();
 
   context.fillStyle = "rgba(255, 219, 143, 0.84)";
-  for (const point of path) {
-    context.beginPath();
-    context.arc(point.x, point.y, 7, 0, Math.PI * 2);
-    context.fill();
+  for (const wallPath of wallPaths) {
+    for (const point of wallPath) {
+      context.beginPath();
+      context.arc(point.x, point.y, 7, 0, Math.PI * 2);
+      context.fill();
+    }
   }
   label(
     phase.number === 1
@@ -877,39 +1074,43 @@ function drawWall() {
                 : `CHECKPOINTS ${state.checkpointIndex}/3 · FINAL STROKE LOCKED`
               : phase.number === 5
                 ? "AMBER GLOW · DRIPS INACTIVE"
-                : `OFFSET TRACE · NODE ${state.activeNode === 0 ? "A" : "B"} ACTIVE`,
+                : phase.number === 6
+                  ? `OFFSET TRACE · NODE ${state.activeNode === 0 ? "A" : "B"} ACTIVE`
+                  : "TWIN LOOPS · ZONE A 1.5× · ZONE B 2.5×",
     672,
     496,
     "#d8c28f",
     11,
   );
 
-  if (state.trace.length > 0) {
+  const traces = phase.number === 7 ? state.traceByScale : [state.trace];
+  traces.forEach((trace, traceIndex) => {
+    if (trace.length === 0) return;
     context.save();
     context.lineCap = "round";
     context.lineJoin = "round";
-    context.shadowColor = "#ffbd4d";
+    context.shadowColor = phase.number === 7 && traceIndex === 1 ? "#96e2e8" : "#ffbd4d";
     context.shadowBlur = 17;
-    context.strokeStyle = "#ffbf58";
+    context.strokeStyle = phase.number === 7 && traceIndex === 1 ? "#96e2e8" : "#ffbf58";
     context.lineWidth = 8;
     context.beginPath();
-    context.moveTo(state.trace[0].x, state.trace[0].y);
-    for (let index = 1; index < state.trace.length; index += 1) {
-      if (state.trace[index].breakBefore) {
-        context.moveTo(state.trace[index].x, state.trace[index].y);
+    context.moveTo(trace[0].x, trace[0].y);
+    for (let index = 1; index < trace.length; index += 1) {
+      if (trace[index].breakBefore) {
+        context.moveTo(trace[index].x, trace[index].y);
       } else {
-        context.lineTo(state.trace[index].x, state.trace[index].y);
+        context.lineTo(trace[index].x, trace[index].y);
       }
     }
     context.stroke();
-    if (state.trace.length === 1) {
+    if (trace.length === 1) {
       context.fillStyle = "#ffe0a0";
       context.beginPath();
-      context.arc(state.trace[0].x, state.trace[0].y, 5, 0, Math.PI * 2);
+      context.arc(trace[0].x, trace[0].y, 5, 0, Math.PI * 2);
       context.fill();
     }
     context.restore();
-  }
+  });
 }
 
 function label(text, x, y, color, size) {
@@ -961,12 +1162,12 @@ function drawLinkage() {
   context.arc(pivot.x, pivot.y, 6, 0, Math.PI * 2);
   context.fill();
 
-  node(
-    state.pointer.x,
-    state.pointer.y,
-    phase.number === 6 && state.activeNode === 1 ? "#e1a8ff" : "#96e2e8",
-    state.active ? 12 : 10,
-  );
+  const pointerColor = phase.number === 6 && state.activeNode === 1
+    ? "#e1a8ff"
+    : phase.number === 7 && state.scaleIndex === 1
+      ? "#ffbf58"
+      : "#96e2e8";
+  node(state.pointer.x, state.pointer.y, pointerColor, state.active ? 12 : 10);
   node(output.x, output.y, "#ffe09b", state.active ? 13 : 11);
   if (phase.number === 6) {
     label(
@@ -974,6 +1175,14 @@ function drawLinkage() {
       state.pointer.x + 15,
       state.pointer.y - 12,
       state.activeNode === 0 ? "#96e2e8" : "#e1a8ff",
+      10,
+    );
+  } else if (phase.number === 7) {
+    label(
+      `ZONE ${state.scaleIndex === 0 ? "A" : "B"}`,
+      state.pointer.x + 15,
+      state.pointer.y - 12,
+      pointerColor,
       10,
     );
   }
@@ -986,7 +1195,9 @@ function drawLinkage() {
           ? "DRIFTING PIVOT"
           : phase.number === 6
             ? "FOSSILIZED PIVOT"
-            : "FIXED PIVOT",
+            : phase.number === 7
+              ? `ZONE ${state.scaleIndex === 0 ? "A" : "B"} PIVOT`
+              : "FIXED PIVOT",
     pivot.x - 43,
     pivot.y + 45,
     "#efd49c",
@@ -995,7 +1206,9 @@ function drawLinkage() {
   label(
     phase.number === 6
       ? `NODE ${state.activeNode === 0 ? "A" : "B"} ACTIVE · N TO SWAP`
-      : `2-NODE LINKAGE · ${currentScale().toFixed(1)}×`,
+      : phase.number === 7
+        ? `ZONE ${state.scaleIndex === 0 ? "A" : "B"} · ${currentScale().toFixed(1)}× · T TO SWAP`
+        : `2-NODE LINKAGE · ${currentScale().toFixed(1)}×`,
     446,
     286,
     "#d9c18f",
@@ -1067,7 +1280,7 @@ function drawActivationPips() {
 
 function drawConveyor() {
   const direction = state.beltReversed ? -1 : 1;
-  if ([3, 5, 6].includes(currentPhase().number)) {
+  if ([3, 5, 6, 7].includes(currentPhase().number)) {
     drawActivationPips();
     drawBelt(680, 572, 210, direction, `BELT A · ${direction > 0 ? "→" : "←"}`);
     drawBelt(912, 572, 210, -direction, `BELT B · ${direction > 0 ? "←" : "→"}`);
@@ -1104,7 +1317,9 @@ function drawHud() {
               ? "MATCH CHECKPOINTS"
                 : phase.number === 5
                   ? "TRACE THE TRIANGLE"
-                  : "SWAP LINKAGE NODES",
+                  : phase.number === 6
+                    ? "SWAP LINKAGE NODES"
+                    : "TRACE TWIN LOOPS",
     72,
     99,
   );
@@ -1152,13 +1367,16 @@ function drawHud() {
               ? "Feather 2 px at a time · match checkpoints in order · finish the wall stroke"
               : phase.number === 5
                 ? "Read the amber warning glow · three pips cue harmless belt reversals"
-                : "Press N at each bend to swap nodes · keep the arm within pivot reach",
+                : phase.number === 6
+                  ? "Press N at each bend to swap nodes · keep the arm within pivot reach"
+                  : "Trace steadily; press T at the crossing to swap zones · progress decays during pauses",
     72,
     642,
   );
 }
 
 function render() {
+  updateTraceDecay();
   drawBackground();
   drawBlueprint();
   drawWall();
@@ -1194,7 +1412,7 @@ window.addEventListener("keydown", (event) => {
     return;
   }
 
-  if (event.key.toLowerCase() === "t" && currentPhase().number === 3 && !state.won) {
+  if (event.key.toLowerCase() === "t" && [3, 7].includes(currentPhase().number) && !state.won) {
     event.preventDefault();
     toggleScale();
     return;
