@@ -186,6 +186,19 @@ const MAELSTROM_BLOCK_SITES = [
   { edge: "Zone B west", x: 790, y: 265 },
   { edge: "Zone B east", x: 990, y: 265 },
 ];
+const HEART_FIRST_DRIP_MS = 1000;
+const HEART_DRIP_WARNING_MS = 560;
+const HEART_DRIP_INTERVAL_MS = 1950;
+const HEART_DRIP_SPEED = 165;
+const HEART_DRIFT_SPEED = 46;
+const HEART_DRIP_DAMAGE = 34;
+const HEART_HIT_COOLDOWN_MS = 850;
+const HEART_FLIP_FLASH_MS = 650;
+const HEART_DRIP_LANES = [750, 840, 930, 1020];
+const HEART_HAZARDS = [
+  { label: "U", startX: 690, endX: 1070, y: 316, speed: 0.44 },
+  { label: "L", startX: 1070, endX: 690, y: 408, speed: 0.48 },
+];
 const PRESSURE_SCALE = 2.5;
 const PRESSURE_FIRST_DRIP_MS = 1350;
 const PRESSURE_DRIP_WARNING_MS = 650;
@@ -690,6 +703,31 @@ const PHASES = [
     wallTolerance: 14,
     completionThreshold: 0.9,
   },
+  {
+    number: 30,
+    name: "Heart of Amber",
+    inputPaths: [
+      [
+        { x: 340, y: 408 },
+        { x: 268, y: 382 },
+        { x: 280, y: 326 },
+        { x: 340, y: 312 },
+        { x: 400, y: 326 },
+        { x: 412, y: 382 },
+        { x: 340, y: 408 },
+      ],
+      [
+        { x: 340, y: 388 },
+        { x: 300, y: 360 },
+        { x: 340, y: 332 },
+        { x: 380, y: 360 },
+        { x: 340, y: 388 },
+      ],
+    ],
+    inputTolerance: 8,
+    wallTolerance: 18,
+    completionThreshold: 0.9,
+  },
 ];
 
 const state = {
@@ -742,6 +780,11 @@ const state = {
   lastInversionUpdateAt: 0,
   inversionFlipFlashUntil: 0,
   maelstromBlocksCreated: 0,
+  heartHazardProgress: [0.15, 0.35],
+  heartHazardCooldowns: [0, 0],
+  lastHeartUpdateAt: 0,
+  heartFlipFlashUntil: 0,
+  heartRestarts: 0,
   integrity: 100,
   nodeLatched: false,
   nodeLocks: 0,
@@ -766,7 +809,7 @@ function currentPhase() {
 
 function currentInputPath() {
   const phase = currentPhase();
-  if (phase.number === 18) return phase.inputPaths[state.splitPathIndex];
+  if ([18, 30].includes(phase.number)) return phase.inputPaths[state.splitPathIndex];
   if (phase.number !== 8) return phase.inputPath;
   return phase.inputPath.map((point) => ({
     x: point.x + state.carrierOffset.x,
@@ -859,7 +902,7 @@ function nearestPathSegment(point) {
       phase.nodeSequence[nearest.segment] !== state.activeNode;
     const previousSegment = state.previousSample ? state.previousSample.segment : null;
     const tiedTracePrefersCandidate =
-      [7, 10, 23, 24, 26, 27, 28, 29].includes(phase.number) &&
+      [7, 10, 23, 24, 26, 27, 28, 29, 30].includes(phase.number) &&
       nearest &&
       Math.abs(distance - nearest.distance) < 0.001 &&
       previousSegment !== null &&
@@ -887,7 +930,7 @@ function nearestPathSegment(point) {
 
 function progress() {
   let covered = 0;
-  if (currentPhase().number === 18) {
+  if ([18, 30].includes(currentPhase().number)) {
     const sampleCount = state.splitCoverage.reduce((count, path) =>
       count + path.length * COVERAGE_SAMPLES,
     0);
@@ -967,6 +1010,16 @@ function phaseComplete() {
       state.maelstromBlocksCreated > 0 &&
       phase.scaleZoneSequence.every((zone, index) =>
         segmentProgress(state.coverageByScale[zone][index]) >= phase.completionThreshold,
+      )
+    );
+  }
+  if (phase.number === 30) {
+    return (
+      state.splitPathIndex === 1 &&
+      state.activations >= 6 &&
+      state.integrity > 0 &&
+      state.splitCoverage.every((path) =>
+        path.every((segment) => segmentProgress(segment) >= phase.completionThreshold),
       )
     );
   }
@@ -1107,7 +1160,7 @@ function samplePointer() {
     }
     return;
   }
-  if ([19, 22, 26, 29].includes(phase.number) && nearest.distance * currentScale() > phase.wallTolerance) {
+  if ([19, 22, 26, 29, 30].includes(phase.number) && nearest.distance * currentScale() > phase.wallTolerance) {
     state.previousSample = null;
     state.traceBreak = true;
     setStatus(
@@ -1117,7 +1170,9 @@ function samplePointer() {
           ? "Razor scale slip: micro-adjust back into the narrow 4.0× corridor."
           : phase.number === 29
             ? "Maelstrom tolerance exceeded! Center inside the tight dual-scale corridor."
-            : "Stylus angle left the narrow wall corridor. Feather back onto the highlighted checkpoint line.",
+            : phase.number === 30
+              ? "Heart corridor slipped! Re-center inside the amber master blueprint."
+              : "Stylus angle left the narrow wall corridor. Feather back onto the highlighted checkpoint line.",
     );
     return;
   }
@@ -1294,7 +1349,7 @@ function registerActivation() {
 function feedSecondSplitPath() {
   const phase = currentPhase();
   if (
-    phase.number !== 18 ||
+    ![18, 30].includes(phase.number) ||
     state.splitPathIndex !== 0 ||
     !state.coverage.every((segment) => segmentProgress(segment) >= phase.completionThreshold)
   ) {
@@ -1385,6 +1440,13 @@ function beginActivation() {
       setStatus(
         `Activation ${state.activations}: maelstrom reversed! Drift flipped and lingering blocks thawed 3s faster.`,
       );
+    } else if (currentPhase().number === 30) {
+      state.heartFlipFlashUntil = performance.now() + HEART_FLIP_FLASH_MS;
+      setStatus(
+        splitPathFed
+          ? `Activation ${state.activations}: Heart shell complete! Belts reversed and Inner Core unlocked.`
+          : `Activation ${state.activations}: Heart reversal! Conveyors, drips, and moving hazards inverted.`,
+      );
     } else if ([3, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 21, 22].includes(currentPhase().number)) {
       setStatus(`Activation ${state.activations}: both adjacent belts reversed. All three pips lit.`);
     } else {
@@ -1431,6 +1493,8 @@ function beginActivation() {
               ? `Core pulse ${state.activations}. Track A & B flip on the next third-activation beat.`
             : currentPhase().number === 29
               ? `Activation ${state.activations}. Swap zones (T) around lingering blocks; 3rd flip thaws them faster.`
+            : currentPhase().number === 30
+              ? `Activation ${state.activations}. Part ${state.splitPathIndex + 1}/2 — brace for the next conveyor flip!`
             : currentPhase().number === 8
               ? `Short burst ${state.activations}. Trace one corridor segment, then release at the corner.`
               : `Pantograph activated (${state.activations}). Trace the miniature line.`,
@@ -2398,6 +2462,130 @@ function updateFossilMaelstrom() {
   if (phaseComplete()) finishPhase();
 }
 
+function instantRestartHeartOfAmber() {
+  const phase = currentPhase();
+  const now = performance.now();
+  state.heartRestarts += 1;
+  state.active = false;
+  state.previousSample = null;
+  state.traceBreak = true;
+  state.activations = 0;
+  state.activationPips = 0;
+  state.beltReversed = false;
+  state.integrity = 100;
+  state.resinDrips = [];
+  state.nextDripAt = now + HEART_FIRST_DRIP_MS;
+  state.nextDripLane = 0;
+  state.heartHazardProgress = [0.15, 0.35];
+  state.heartHazardCooldowns = [0, 0];
+  state.lastHeartUpdateAt = now;
+  state.heartFlipFlashUntil = 0;
+  state.splitPathIndex = 0;
+  state.splitCoverage = phase.inputPaths.map((p) =>
+    p.slice(1).map(() => new Uint8Array(COVERAGE_SAMPLES)),
+  );
+  state.splitTrace = phase.inputPaths.map(() => []);
+  state.coverage = state.splitCoverage[0];
+  state.trace = state.splitTrace[0];
+  state.pointer = { ...phase.inputPaths[0][0] };
+  setStatus(
+    `Heart of Amber breached — instant restart #${state.heartRestarts}! Dodge drips and moving hazards.`,
+  );
+}
+
+function updateHeartOfAmber() {
+  if (currentPhase().number !== 30 || !state.tutorialLocked || state.won || state.lost) return;
+
+  const now = performance.now();
+  if (!state.lastHeartUpdateAt) state.lastHeartUpdateAt = now;
+  const dt = clamp((now - state.lastHeartUpdateAt) / 1000, 0, 0.05);
+  state.lastHeartUpdateAt = now;
+
+  // Max-pressure staggered dripping rain coupled to belt reversal
+  if (!state.nextDripAt) state.nextDripAt = now + HEART_FIRST_DRIP_MS;
+  if (now >= state.nextDripAt) {
+    const lane = state.nextDripLane;
+    const startX = HEART_DRIP_LANES[lane];
+    const driftDirection = state.beltReversed ? -1 : 1;
+    state.resinDrips.push({
+      lane,
+      x: startX,
+      startX,
+      y: 205,
+      startedAt: now,
+      falling: false,
+      direction: driftDirection,
+      hitStylus: false,
+    });
+    state.nextDripLane = (lane + 1) % HEART_DRIP_LANES.length;
+    state.nextDripAt = now + HEART_DRIP_INTERVAL_MS;
+  }
+
+  const activeDrops = [];
+  const stylus = state.active ? project(state.pointer) : null;
+  for (const drip of state.resinDrips) {
+    const elapsed = now - drip.startedAt;
+    drip.falling = elapsed >= HEART_DRIP_WARNING_MS;
+    const fallSeconds = Math.max(0, (elapsed - HEART_DRIP_WARNING_MS) / 1000);
+    drip.y = drip.falling ? 205 + fallSeconds * HEART_DRIP_SPEED : 205;
+    drip.x = clamp(
+      drip.startX + drip.direction * fallSeconds * HEART_DRIFT_SPEED,
+      CAVERN_BOUNDS.left + 12,
+      CAVERN_BOUNDS.right - 12,
+    );
+    if (drip.y > 520) continue;
+    activeDrops.push(drip);
+
+    if (
+      state.active &&
+      drip.falling &&
+      !drip.hitStylus &&
+      Math.hypot(stylus.x - drip.x, stylus.y - drip.y) <= RESIN_DRIP_RADIUS + 6
+    ) {
+      drip.hitStylus = true;
+      state.integrity = clamp(state.integrity - HEART_DRIP_DAMAGE, 0, 100);
+      if (state.integrity === 0) {
+        instantRestartHeartOfAmber();
+        return;
+      }
+      const remainingPips = Math.ceil(state.integrity / HEART_DRIP_DAMAGE);
+      setStatus(
+        `Amber surge hit the stylus! ${remainingPips} pip${remainingPips === 1 ? "" : "s"} left — breach instant-restarts.`,
+      );
+    }
+  }
+  state.resinDrips = activeDrops;
+
+  // Two moving hazards synchronized with conveyor direction
+  const dir = state.beltReversed ? -1 : 1;
+  for (let index = 0; index < HEART_HAZARDS.length; index += 1) {
+    const hazard = HEART_HAZARDS[index];
+    let t = state.heartHazardProgress[index] + dir * hazard.speed * dt;
+    while (t > 1) t -= 1;
+    while (t < 0) t += 1;
+    state.heartHazardProgress[index] = t;
+
+    const x = hazard.startX + (hazard.endX - hazard.startX) * t;
+    if (
+      state.active &&
+      now >= state.heartHazardCooldowns[index] &&
+      Math.hypot(stylus.x - x, stylus.y - hazard.y) <= RESIN_DRIP_RADIUS + 6
+    ) {
+      state.heartHazardCooldowns[index] = now + HEART_HIT_COOLDOWN_MS;
+      state.integrity = clamp(state.integrity - HEART_DRIP_DAMAGE, 0, 100);
+      if (state.integrity === 0) {
+        instantRestartHeartOfAmber();
+        return;
+      }
+      const remainingPips = Math.ceil(state.integrity / HEART_DRIP_DAMAGE);
+      setStatus(
+        `Moving hazard ${hazard.label} hit the stylus! ${remainingPips} pip${remainingPips === 1 ? "" : "s"} left.`,
+      );
+    }
+  }
+  if (phaseComplete()) finishPhase();
+}
+
 function updateCounterCurrentDrips() {
   if (currentPhase().number !== 15 || !state.tutorialLocked || state.won || state.lost) return;
 
@@ -2847,6 +3035,12 @@ function finishPhase() {
       `You chained both scaling zones through high-speed moving drips and lingering amber blocks, holding the tight corridor with ${Math.ceil(state.integrity / MAELSTROM_DRIP_DAMAGE)} hull pip${Math.ceil(state.integrity / MAELSTROM_DRIP_DAMAGE) === 1 ? "" : "s"} left.`;
     dialogInstructions.innerHTML =
       "<li>Phase 29 — Fossil Maelstrom complete. The finale awaits!</li><li>Replay Phase 29 to master the dual-scale maelstrom.</li>";
+  } else if (phase.number === 30) {
+    dialogTitle.textContent = "Heart of Amber ignited";
+    dialogCopy.textContent =
+      `You mastered the climax cavern—tracing both parts of the master blueprint under max drip pressure, moving hazards, and constant third-activation conveyor flips with ${Math.ceil(state.integrity / HEART_DRIP_DAMAGE)} pip${Math.ceil(state.integrity / HEART_DRIP_DAMAGE) === 1 ? "" : "s"} left${state.heartRestarts ? ` (${state.heartRestarts} instant restart${state.heartRestarts === 1 ? "" : "s"})` : " on the first run"}!`;
+    dialogInstructions.innerHTML =
+      "<li><strong>Expedition Complete!</strong> All thirty phases of Amber Pantograph conquered.</li><li>Replay Phase 30 to chase a zero-restart run.</li>";
   }
   dialogAction.textContent = state.phaseIndex < PHASES.length - 1
     ? `Continue to Phase ${PHASES[state.phaseIndex + 1].number}`
@@ -2890,6 +3084,11 @@ function showTutorial() {
   state.lastInversionUpdateAt = 0;
   state.inversionFlipFlashUntil = 0;
   state.maelstromBlocksCreated = 0;
+  state.heartHazardProgress = [0.15, 0.35];
+  state.heartHazardCooldowns = [0, 0];
+  state.lastHeartUpdateAt = 0;
+  state.heartFlipFlashUntil = 0;
+  state.heartRestarts = 0;
   state.integrity = 100;
   state.nodeLatched = false;
   state.nodeLocks = 0;
@@ -2918,7 +3117,7 @@ function showTutorial() {
   state.pointer = { ...currentInputPath()[0] };
   const freshCoverage = (path = currentInputPath()) =>
     path.slice(1).map(() => new Uint8Array(COVERAGE_SAMPLES));
-  if (phase.number === 18) {
+  if ([18, 30].includes(phase.number)) {
     state.splitCoverage = phase.inputPaths.map((path) => freshCoverage(path));
     state.splitTrace = phase.inputPaths.map(() => []);
     state.coverageByScale = [];
@@ -3072,6 +3271,11 @@ function showTutorial() {
       "High-speed moving drips, lingering amber blocks, and tight tolerances guard the final compound blueprint. Chain Zone A/B scale swaps and third-activation conveyor reversals with precision.";
     dialogInstructions.innerHTML =
       "<li><strong>Compound dual-scale:</strong> trace Zone A (lower wing) at 1.5× and press T at the shared hub for Zone B (upper wing) at 2.5×.</li><li><strong>Lingering blocks:</strong> fast drifting drips harden into 8.5 s blocks; swap zones to stay productive while waiting.</li><li><strong>Reversal thaw:</strong> every third activation flips both conveyors, reverses drip drift, and shaves 3.0 s off every lingering block.</li>";
+  } else if (phase.number === 30) {
+    dialogCopy.textContent =
+      "Climax cavern combining max drip pressure, moving horizontal hazards, and full paired belts. Trace the two-part master blueprint under constant reversals—any full breach instant-restarts the run.";
+    dialogInstructions.innerHTML =
+      "<li><strong>Master blueprint:</strong> trace Part 1 (Outer Shell); the third activation after finishing unlocks Part 2 (Inner Core).</li><li><strong>Coupled chaos:</strong> every third activation flips both adjacent belts, the staggered drip drift, and both moving hazard orbs (U &amp; L).</li><li><strong>Instant restart:</strong> three hull pips guard against surges—losing all pips instantly resets Phase 30 without closing the cavern.</li>";
   } else if (phase.number === 8) {
     dialogCopy.textContent =
       "Follow the tight projected corridor one short activation burst at a time. Release at every corner before starting the next segment.";
@@ -3216,6 +3420,11 @@ function lockTutorial() {
   if (phase.number === 29) {
     state.nextDripAt = performance.now() + MAELSTROM_FIRST_DRIP_MS;
   }
+  if (phase.number === 30) {
+    const now = performance.now();
+    state.nextDripAt = now + HEART_FIRST_DRIP_MS;
+    state.lastHeartUpdateAt = now;
+  }
   setStatus(
     phase.number === 1
       ? "Tutorial locked. Trace the straight blueprint line onto the wall."
@@ -3271,6 +3480,8 @@ function lockTutorial() {
                                           ? "Inversion Core · rapid activations · read both trajectories & belt flips together"
                                         : phase.number === 29
                                           ? "Fossil Maelstrom · Zone A 1.5× / Zone B 2.5× · fast drips & lingering blocks"
+                                        : phase.number === 30
+                                          ? "Heart of Amber · 2-part master blueprint · max drip pressure · instant-restart on breach"
                                           : "Trace all five checkpoints through the narrow corridor; plan around long-lived crusts and the third-activation reversal.",
   );
 }
@@ -3476,6 +3687,8 @@ function drawBlueprint() {
             ? "INVERSION CORE · RAPID PULSE CHECKPOINTS"
           : phase.number === 29
             ? "FOSSIL MAELSTROM · COMPOUND DUAL-SCALE"
+          : phase.number === 30
+            ? "HEART OF AMBER · MASTER BLUEPRINT"
         : "MINIATURE BLUEPRINT",
     74,
     235,
@@ -3485,7 +3698,7 @@ function drawBlueprint() {
   context.save();
   context.lineCap = "round";
   context.lineJoin = "round";
-  if (phase.number === 18) {
+  if ([18, 30].includes(phase.number)) {
     phase.inputPaths.forEach((miniPath, index) => {
       context.strokeStyle = index === state.splitPathIndex
         ? "rgba(136, 213, 229, 0.18)"
@@ -3508,7 +3721,7 @@ function drawBlueprint() {
   context.lineJoin = "round";
   context.strokeStyle = "rgba(136, 213, 229, 0.78)";
   context.lineWidth = 4;
-  if (phase.number === 18) {
+  if ([18, 30].includes(phase.number)) {
     phase.inputPaths.forEach((miniPath, index) => {
       context.strokeStyle = index === state.splitPathIndex
         ? "rgba(136, 213, 229, 0.9)"
@@ -3532,7 +3745,7 @@ function drawBlueprint() {
   }
   context.restore();
 
-  if (phase.number === 18) {
+  if ([18, 30].includes(phase.number)) {
     phase.inputPaths.forEach((miniPath, pathIndex) => {
       miniPath.forEach((point, index) => {
         context.fillStyle = pathIndex === state.splitPathIndex
@@ -3692,6 +3905,14 @@ function drawBlueprint() {
       "#edc27c",
       9,
     );
+  } else if (phase.number === 30) {
+    label(
+      `PART ${state.splitPathIndex + 1}/2 (${state.splitPathIndex === 0 ? "SHELL" : "CORE"}) · RESTARTS: ${state.heartRestarts}`,
+      75,
+      462,
+      "#ffcf76",
+      9,
+    );
   }
   label(
     phase.number === 1
@@ -3748,6 +3969,8 @@ function drawBlueprint() {
                             ? `CORE CHECKPOINTS ${state.checkpointIndex}/5 · RAPID ACTIVATIONS`
                           : phase.number === 29
                             ? "ZONE A 1.5× · ZONE B 2.5× · SWAP AT HUB (T)"
+                          : phase.number === 30
+                            ? "MASTER BLUEPRINT · PART 1 SHELL · PART 2 CORE"
                       : `CHECKPOINTS ${state.checkpointIndex}/6 · RECOVER WALL OVERSHOOTS`,
     74,
     496,
@@ -3758,6 +3981,82 @@ function drawBlueprint() {
 
 function drawResinTelegraphs() {
   const phase = currentPhase();
+  if (phase.number === 30) {
+    const now = performance.now();
+    const dir = state.beltReversed ? -1 : 1;
+    const flashing = state.heartFlipFlashUntil > now;
+    context.save();
+    for (let lane = 0; lane < HEART_DRIP_LANES.length; lane += 1) {
+      const startX = HEART_DRIP_LANES[lane];
+      const active = state.resinDrips.some((d) => d.lane === lane);
+      context.strokeStyle = active
+        ? "rgba(255, 165, 75, 0.92)"
+        : "rgba(223, 166, 91, 0.28)";
+      context.lineWidth = active ? 2.5 : 1.25;
+      context.setLineDash([4, 7]);
+      context.beginPath();
+      context.moveTo(startX, 196);
+      context.lineTo(
+        clamp(startX + dir * 88, CAVERN_BOUNDS.left + 12, CAVERN_BOUNDS.right - 12),
+        516,
+      );
+      context.stroke();
+      context.setLineDash([]);
+    }
+    for (let index = 0; index < HEART_HAZARDS.length; index += 1) {
+      const hazard = HEART_HAZARDS[index];
+      const fromX = dir > 0 ? hazard.startX : hazard.endX;
+      const toX = dir > 0 ? hazard.endX : hazard.startX;
+      context.strokeStyle = flashing
+        ? "rgba(255, 226, 158, 0.98)"
+        : "rgba(255, 128, 80, 0.6)";
+      context.shadowColor = flashing ? "#ffe29e" : "rgba(255, 108, 60, 0.45)";
+      context.shadowBlur = flashing ? 18 : 6;
+      context.lineWidth = flashing ? 3.5 : 2;
+      context.beginPath();
+      context.moveTo(fromX, hazard.y);
+      context.lineTo(toX, hazard.y);
+      context.stroke();
+      const t = state.heartHazardProgress[index];
+      const x = hazard.startX + (hazard.endX - hazard.startX) * t;
+      const cooling = now < state.heartHazardCooldowns[index];
+      context.fillStyle = cooling ? "#ffe0a0" : "#ff6b44";
+      context.shadowColor = "#ff5b35";
+      context.shadowBlur = 18;
+      context.beginPath();
+      context.arc(x, hazard.y, 11, 0, Math.PI * 2);
+      context.fill();
+      context.shadowBlur = 0;
+      context.fillStyle = "#1c0e09";
+      context.font = '700 10px "Manrope", "Segoe UI", sans-serif';
+      context.fillText(hazard.label, x - 3.5, hazard.y + 3.5);
+    }
+    for (const drip of state.resinDrips) {
+      context.strokeStyle = "rgba(255, 174, 80, 0.5)";
+      context.lineWidth = drip.falling ? 4.5 : 2;
+      context.beginPath();
+      context.moveTo(drip.startX, 196);
+      context.lineTo(drip.x, drip.y - 6);
+      context.stroke();
+      context.fillStyle = drip.falling ? "#ff9e42" : "#d8953c";
+      context.shadowColor = "#ff8d2e";
+      context.shadowBlur = drip.falling ? 16 : 9;
+      context.beginPath();
+      context.arc(drip.x, drip.y, drip.falling ? 10 : 7, 0, Math.PI * 2);
+      context.fill();
+    }
+    context.restore();
+    label(
+      flashing
+        ? "HEART REVERSAL! BELTS, DRIPS & HAZARDS INVERTED"
+        : `HEART OF AMBER · DRIFT ${dir > 0 ? "→" : "←"} · U & L HAZARDS ACTIVE`,
+      690,
+      192,
+      flashing ? "#ffe6ad" : "#ffb274",
+      10,
+    );
+    return;
+  }
   if (phase.number === 29) {
     const driftDirection = state.beltReversed ? -1 : 1;
     context.save();
@@ -4890,7 +5189,7 @@ function drawWall() {
   const phase = currentPhase();
   const pivot = currentPivot();
   const path = currentInputPath().map((point) => project(point, currentScale(), pivot));
-  const wallPaths = phase.number === 18
+  const wallPaths = [18, 30].includes(phase.number)
     ? phase.inputPaths.map((miniPath) =>
         miniPath.map((point) => project(point, currentScale(), pivot)),
       )
@@ -4984,7 +5283,7 @@ function drawWall() {
     wallPaths.forEach((wallPath, index) => {
       context.strokeStyle = [7, 10, 29].includes(phase.number)
         ? index === 0 ? "rgba(136, 213, 229, 0.12)" : "rgba(255, 191, 88, 0.12)"
-        : phase.number === 18
+        : [18, 30].includes(phase.number)
           ? index === state.splitPathIndex ? "rgba(136, 213, 229, 0.18)" : "rgba(255, 191, 88, 0.07)"
         : phase.number === 9 && state.overshooting
           ? "rgba(255, 94, 82, 0.18)"
@@ -4995,7 +5294,7 @@ function drawWall() {
       context.setLineDash([8, 9]);
       context.strokeStyle = [7, 10, 29].includes(phase.number)
         ? index === 0 ? "rgba(136, 213, 229, 0.68)" : "rgba(255, 191, 88, 0.68)"
-        : phase.number === 18
+        : [18, 30].includes(phase.number)
           ? index === state.splitPathIndex ? "rgba(136, 213, 229, 0.9)" : "rgba(255, 191, 88, 0.42)"
         : phase.number === 9 && state.overshooting
           ? "rgba(255, 94, 82, 0.92)"
@@ -5024,6 +5323,9 @@ function drawWall() {
   }
   if (phase.number === 29) {
     drawCorridorWalls(path, phase.wallTolerance, "rgba(255, 138, 78, 0.9)");
+  }
+  if (phase.number === 30) {
+    drawCorridorWalls(path, phase.wallTolerance, "rgba(255, 200, 96, 0.9)");
   }
   context.restore();
 
@@ -5101,16 +5403,18 @@ function drawWall() {
                                                             ? `INVERSION CORE · CP ${state.checkpointIndex}/5 · ${Math.ceil(state.integrity)}% INTEGRITY`
                                                           : phase.number === 29
                                                             ? `FOSSIL MAELSTROM · ZONE ${state.scaleIndex === 0 ? "A" : "B"} · ${Math.ceil(state.integrity / MAELSTROM_DRIP_DAMAGE)}/4 PIPS`
+                                                          : phase.number === 30
+                                                            ? `HEART OF AMBER · PART ${state.splitPathIndex + 1}/2 · ${Math.ceil(state.integrity / HEART_DRIP_DAMAGE)}/3 PIPS`
                     : phase.number === 8
                       ? "NARROW CORRIDOR · RELEASE AT EACH CORNER"
                       : `CHECKPOINTS ${state.checkpointIndex}/6 · TENSION ${Math.round(state.tension)}%`,
     672,
-    [21, 22, 23, 24, 26, 27, 28, 29].includes(phase.number) ? 514 : 496,
+    [21, 22, 23, 24, 26, 27, 28, 29, 30].includes(phase.number) ? 514 : 496,
     "#d8c28f",
     11,
   );
 
-  const traces = phase.number === 18
+  const traces = [18, 30].includes(phase.number)
     ? state.splitTrace
     : [7, 10, 29].includes(phase.number)
       ? state.traceByScale
@@ -5120,13 +5424,13 @@ function drawWall() {
     context.save();
     context.lineCap = "round";
     context.lineJoin = "round";
-    context.shadowColor = phase.number === 18
+    context.shadowColor = [18, 30].includes(phase.number)
       ? traceIndex === 0 ? "#96e2e8" : "#ffbf58"
       : [7, 10, 29].includes(phase.number) && traceIndex === 1
         ? "#96e2e8"
         : "#ffbd4d";
     context.shadowBlur = 17;
-    context.strokeStyle = phase.number === 18
+    context.strokeStyle = [18, 30].includes(phase.number)
       ? traceIndex === 0 ? "#96e2e8" : "#ffbf58"
       : [7, 10, 29].includes(phase.number) && traceIndex === 1
         ? "#96e2e8"
@@ -5423,7 +5727,7 @@ function drawActivationPips() {
 
 function drawConveyor() {
   const direction = state.beltReversed ? -1 : 1;
-  if ([3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27, 28, 29].includes(currentPhase().number)) {
+  if ([3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27, 28, 29, 30].includes(currentPhase().number)) {
     drawActivationPips();
     drawBelt(680, 572, 210, direction, `BELT A · ${direction > 0 ? "→" : "←"}`);
     drawBelt(912, 572, 210, -direction, `BELT B · ${direction > 0 ? "←" : "→"}`);
@@ -5536,7 +5840,9 @@ function drawHud() {
                                                         ? "RIDE THE AMBER CASCADE"
                                                         : phase.number === 28
                                                           ? "STABILIZE THE INVERSION CORE"
-                                                          : "CONQUER THE FOSSIL MAELSTROM",
+                                                          : phase.number === 29
+                                                            ? "CONQUER THE FOSSIL MAELSTROM"
+                                                            : "HEART OF AMBER · FINALE",
     72,
     99,
   );
@@ -5578,6 +5884,8 @@ function drawHud() {
             ? `CP ${state.checkpointIndex}/5 · ACT ${state.activations}/6+ · FLIP IN ${next}`
           : phase.number === 29
             ? `ZONE ${state.scaleIndex === 0 ? "A 1.5×" : "B 2.5×"} · BLOCKS ${state.resinBlocks.length}/${MAELSTROM_MAX_BLOCKS} · FLIP IN ${next}`
+          : phase.number === 30
+            ? `PART ${state.splitPathIndex + 1}/2 · ACT ${state.activations}/6+ · FLIP IN ${next}`
         : phase.number === 19
           ? `SEAL CHECKPOINT ${state.checkpointIndex}/5 · REVERSAL IN ${next}`
       : state.tutorialLocked
@@ -5600,7 +5908,7 @@ function drawHud() {
     context.roundRect(922, 154, 192 * (state.tension / 100), 8, 4);
     context.fill();
   }
-  if ([12, 14, 17, 20, 21, 22, 23, 24, 26, 27, 28, 29].includes(phase.number)) {
+  if ([12, 14, 17, 20, 21, 22, 23, 24, 26, 27, 28, 29, 30].includes(phase.number)) {
     const integrityColor = state.integrity <= 35 ? "#ff6258" : "#f3bd61";
     label(
       phase.number === 12
@@ -5623,6 +5931,8 @@ function drawHud() {
               ? `CORE ${Math.ceil(state.integrity)}% · ${Math.ceil(state.integrity / INVERSION_DRIP_DAMAGE)}/4 PIPS`
             : phase.number === 29
               ? `HULL ${state.integrity}% · ${Math.ceil(state.integrity / MAELSTROM_DRIP_DAMAGE)}/4 PIPS`
+            : phase.number === 30
+              ? `HEART ${state.integrity}% · ${Math.ceil(state.integrity / HEART_DRIP_DAMAGE)}/3 PIPS`
           : `HULL INTEGRITY ${state.integrity}%`,
       922,
       145,
@@ -5702,6 +6012,8 @@ function drawHud() {
                                           ? "Rapid activations (<2.8s) · both drip tracks flip on every 3rd activation · lock all 5 checkpoints"
                                         : phase.number === 29
                                           ? "Chain Zone A/B swaps (T) · fast drifting drips · lingering blocks thaw -3s on 3rd flip"
+                                        : phase.number === 30
+                                          ? "Max drip pressure · U & L hazards flip with belts · Part 1→2 on 3rd flip · instant-restart on breach"
                                           : "Trace checkpoints in order · narrow projected corridor · slow-cure blocks last 9.5s",
     72,
     642,
@@ -5725,6 +6037,7 @@ function render() {
   updateAmberCascade();
   updateInversionCore();
   updateFossilMaelstrom();
+  updateHeartOfAmber();
   drawBackground();
   drawBlueprint();
   drawWall();
@@ -5742,7 +6055,7 @@ canvas.addEventListener("pointerdown", (event) => {
     canvas.setPointerCapture(event.pointerId);
     const splitPathBefore = state.splitPathIndex;
     beginActivation();
-    if (currentPhase().number !== 18 || state.splitPathIndex === splitPathBefore) {
+    if (![18, 30].includes(currentPhase().number) || state.splitPathIndex === splitPathBefore) {
       movePointer(point);
     }
     useCounterCurrentShortcut();
