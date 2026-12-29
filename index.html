@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#10191a">
+  <title>Amber Pantograph — Cavern Entry</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="game.js" defer></script>
+</head>
+<body>
+  <main class="game-shell">
+    <header class="page-header">
+      <div>
+        <p class="eyebrow">FOSSIL CAVERN EXPEDITION</p>
+        <h1>Amber Pantograph</h1>
+      </div>
+      <p class="phase-tag">PHASE 01 <span>·</span> CAVERN ENTRY</p>
+    </header>
+
+    <section class="game-frame" aria-label="Amber Pantograph game">
+      <canvas
+        id="game"
+        width="1200"
+        height="720"
+        tabindex="0"
+        aria-label="Trace a miniature blueprint onto the cavern wall using the amber pantograph."
+      ></canvas>
+
+      <div class="dialog-backdrop" id="tutorial-overlay">
+        <section class="dialog" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
+          <p class="eyebrow" id="dialog-eyebrow">PHASE 01 · CALIBRATION</p>
+          <h2 id="dialog-title">Cavern Entry</h2>
+          <p id="dialog-copy">
+            Learn the two-node amber pantograph. Trace the miniature straight line and watch
+            the pivot project it onto the giant wall.
+          </p>
+          <ul class="instruction-list" id="dialog-instructions">
+            <li><strong>Mouse:</strong> click and drag along the blueprint line.</li>
+            <li><strong>Keyboard:</strong> hold Space and use the arrow keys.</li>
+            <li>No resin drips are active in this introductory cavern.</li>
+          </ul>
+          <button class="primary-button" id="dialog-action" type="button">Lock tutorial &amp; begin</button>
+        </section>
+      </div>
+    </section>
+
+    <footer class="game-footer">
+      <p id="game-status" aria-live="polite">Tutorial ready. Lock in when you are ready to trace.</p>
+      <div class="footer-actions">
+        <span class="keyboard-hint"><kbd>R</kbd> restart</span>
+        <button class="secondary-button" id="restart-button" type="button">Restart phase</button>
+      </div>
+    </footer>
+  </main>
+</body>
+</html>
