@@ -101,6 +101,14 @@ const FINALE_DRIFT_DISTANCE = 130;
 const FINALE_DRIP_DAMAGE = 25;
 const FINALE_DRIP_LANES = [760, 870, 1000];
 const FINALE_DRIP_DIRECTIONS = [1, -1, 1];
+const PRESSURE_SCALE = 2.5;
+const PRESSURE_FIRST_DRIP_MS = 1350;
+const PRESSURE_DRIP_WARNING_MS = 650;
+const PRESSURE_DRIP_INTERVAL_MS = 3100;
+const PRESSURE_DRIP_SPEED = 180;
+const PRESSURE_DRIP_DAMAGE = 25;
+const PRESSURE_CLUSTER_DURATION_MS = 4500;
+const PRESSURE_CLUSTER_RADIUS = 24;
 const CRUSTED_PERIMETER = [
   { edge: "upper", x: 820, y: 240 },
   { edge: "right", x: 920, y: 360 },
@@ -123,6 +131,13 @@ const SLOW_CURE_SPLATTERS = [
   { edge: "checkpoint 3", x: 810, y: 420 },
   { edge: "checkpoint 4", x: 780, y: 360 },
   { edge: "checkpoint 5", x: 740, y: 390 },
+];
+const PRESSURE_CLUSTER_SITES = [
+  { edge: "upper shoulder", x: 895, y: 472.5 },
+  { edge: "east turn", x: 807.5, y: 460 },
+  { edge: "left hook", x: 770, y: 397.5 },
+  { edge: "lower point", x: 845, y: 285 },
+  { edge: "west bend", x: 920, y: 310 },
 ];
 const BLUEPRINT_BOUNDS = { left: 255, right: 425, top: 285, bottom: 435 };
 const CAVERN_BOUNDS = { left: 670, right: 1120, top: 240, bottom: 495 };
@@ -458,6 +473,25 @@ const PHASES = [
     wallTolerance: 18,
     completionThreshold: 0.9,
   },
+  {
+    number: 22,
+    name: "Pressurized Sap",
+    inputPath: [
+      { x: 350, y: 320 },
+      { x: 370, y: 315 },
+      { x: 405, y: 320 },
+      { x: 420, y: 345 },
+      { x: 400, y: 360 },
+      { x: 420, y: 382 },
+      { x: 390, y: 390 },
+      { x: 360, y: 380 },
+      { x: 340, y: 350 },
+      { x: 350, y: 320 },
+    ],
+    inputTolerance: 6,
+    wallTolerance: 10,
+    completionThreshold: 0.9,
+  },
 ];
 
 const state = {
@@ -526,6 +560,7 @@ function currentInputPath() {
 
 function currentScale() {
   if (currentPhase().number === 17) return PENDULUM_SCALE;
+  if (currentPhase().number === 22) return PRESSURE_SCALE;
   return [3, 7, 10].includes(currentPhase().number)
     ? SCALE_MULTIPLIERS[state.scaleIndex]
     : SCALE;
@@ -711,6 +746,16 @@ function phaseComplete() {
       state.coverage.every((segment) => segmentProgress(segment) >= phase.completionThreshold)
     );
   }
+  if (phase.number === 22) {
+    return (
+      state.activations >= 3 &&
+      state.integrity > 0 &&
+      state.resinBlocksCreated > 0 &&
+      state.resinBlocks.length === 0 &&
+      state.resinDrips.length === 0 &&
+      state.coverage.every((segment) => segmentProgress(segment) >= phase.completionThreshold)
+    );
+  }
   if (phase.number === 13) {
     return (
       state.activations >= 3 &&
@@ -778,10 +823,14 @@ function samplePointer() {
     }
     return;
   }
-  if (phase.number === 19 && nearest.distance * currentScale() > phase.wallTolerance) {
+  if ([19, 22].includes(phase.number) && nearest.distance * currentScale() > phase.wallTolerance) {
     state.previousSample = null;
     state.traceBreak = true;
-    setStatus("Stylus angle left the narrow wall corridor. Feather back onto the highlighted checkpoint line.");
+    setStatus(
+      phase.number === 22
+        ? "Pressure trace overshot the wall corridor. Release the clamp and re-center before tracing."
+        : "Stylus angle left the narrow wall corridor. Feather back onto the highlighted checkpoint line.",
+    );
     return;
   }
 
@@ -864,7 +913,7 @@ function samplePointer() {
   }
 
   if (
-    [13, 16, 18].includes(phase.number) &&
+    [13, 16, 18, 22].includes(phase.number) &&
     state.resinBlocks.some(
       (block) => Math.hypot(output.x - block.x, output.y - block.y) <= block.radius,
     )
@@ -876,7 +925,9 @@ function samplePointer() {
         ? "Hardened wall splatter blocks this stroke. Trace the clear hourglass arms until it thaws."
         : phase.number === 18
           ? "Hardened resin blocks this split-path segment. Trace the open path, then return after it thaws."
-          : "Hardened resin blocks this edge. Trace the clear perimeter and return after it thaws.",
+          : phase.number === 22
+            ? "Hardened sap blocks this clamp. Release and trace open segments until the cluster thaws."
+            : "Hardened resin blocks this edge. Trace the clear perimeter and return after it thaws.",
     );
     return;
   }
@@ -998,7 +1049,9 @@ function beginActivation() {
     } else if (currentPhase().number === 20) {
       state.phase20ReversalGuardUntil = performance.now() + FRACTURE_REVERSAL_GUARD_MS;
       setStatus(`Activation ${state.activations}: both belts reversed. Counterflow shields the stylus for one beat.`);
-    } else if ([3, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 21].includes(currentPhase().number)) {
+    } else if (currentPhase().number === 22) {
+      setStatus(`Activation ${state.activations}: both adjacent conveyors whip into reverse. Release the clamp at the next corner.`);
+    } else if ([3, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 21, 22].includes(currentPhase().number)) {
       setStatus(`Activation ${state.activations}: both adjacent belts reversed. All three pips lit.`);
     } else {
       setStatus(`Activation ${state.activations}: the idle conveyor reversed direction.`);
@@ -1030,6 +1083,8 @@ function beginActivation() {
               ? `Activation ${state.activations}. Read the drip rhythm; reserve the reversal beat for a falling lane.`
             : currentPhase().number === 21
               ? `Activation ${state.activations}. Track the moving resin and stay inside wall reach.`
+            : currentPhase().number === 22
+              ? `Clamp engaged (${state.activations}). Trace a short segment, then release before the next fast drip.`
             : currentPhase().number === 8
               ? `Short burst ${state.activations}. Trace one corridor segment, then release at the corner.`
               : `Pantograph activated (${state.activations}). Trace the miniature line.`,
@@ -1157,47 +1212,63 @@ function updateResinDrips() {
 
 function updateCrustedBlocks() {
   const phase = currentPhase();
-  if (![13, 16, 18, 19].includes(phase.number) || !state.tutorialLocked || state.won || state.lost) return;
+  if (![13, 16, 18, 19, 22].includes(phase.number) || !state.tutorialLocked || state.won || state.lost) return;
 
   const amberLatch = phase.number === 16;
   const splitCheckpoints = phase.number === 18;
   const slowCure = phase.number === 19;
+  const pressureSap = phase.number === 22;
   const splatterSites = amberLatch
     ? AMBER_LATCH_SPLATTERS
     : splitCheckpoints
       ? SPLIT_CHECKPOINT_SPLATTERS
       : slowCure
         ? SLOW_CURE_SPLATTERS
-        : CRUSTED_PERIMETER;
+        : pressureSap
+          ? PRESSURE_CLUSTER_SITES
+          : CRUSTED_PERIMETER;
   const firstDelay = amberLatch
     ? LATCH_SPLATTER_FIRST_DELAY_MS
     : splitCheckpoints
       ? SPLIT_CRUST_FIRST_DRIP_MS
       : slowCure
         ? SLOW_CURE_FIRST_DRIP_MS
-        : CRUSTED_FIRST_DRIP_MS;
+        : pressureSap
+          ? PRESSURE_FIRST_DRIP_MS
+          : CRUSTED_FIRST_DRIP_MS;
   const warningDuration = amberLatch
     ? LATCH_SPLATTER_WARNING_MS
     : splitCheckpoints
       ? SPLIT_CRUST_WARNING_MS
       : slowCure
         ? SLOW_CURE_WARNING_MS
-        : CRUSTED_DRIP_WARNING_MS;
+        : pressureSap
+          ? PRESSURE_DRIP_WARNING_MS
+          : CRUSTED_DRIP_WARNING_MS;
   const interval = amberLatch
     ? LATCH_SPLATTER_INTERVAL_MS
     : splitCheckpoints
       ? SPLIT_CRUST_INTERVAL_MS
       : slowCure
         ? SLOW_CURE_INTERVAL_MS
-        : CRUSTED_DRIP_INTERVAL_MS;
+        : pressureSap
+          ? PRESSURE_DRIP_INTERVAL_MS
+          : CRUSTED_DRIP_INTERVAL_MS;
   const dripSpeed = amberLatch
     ? LATCH_SPLATTER_SPEED
     : splitCheckpoints
       ? SPLIT_CRUST_DRIP_SPEED
       : slowCure
         ? SLOW_CURE_DRIP_SPEED
-        : CRUSTED_DRIP_SPEED;
-  const blockDuration = slowCure ? SLOW_CURE_BLOCK_DURATION_MS : CRUSTED_BLOCK_DURATION_MS;
+        : pressureSap
+          ? PRESSURE_DRIP_SPEED
+          : CRUSTED_DRIP_SPEED;
+  const blockDuration = slowCure
+    ? SLOW_CURE_BLOCK_DURATION_MS
+    : pressureSap
+      ? PRESSURE_CLUSTER_DURATION_MS
+      : CRUSTED_BLOCK_DURATION_MS;
+  const blockRadius = pressureSap ? PRESSURE_CLUSTER_RADIUS : CRUSTED_BLOCK_RADIUS;
   const now = performance.now();
   if (!state.nextDripAt) state.nextDripAt = now + firstDelay;
   if (now >= state.nextDripAt) {
@@ -1210,6 +1281,7 @@ function updateCrustedBlocks() {
       targetY: target.y,
       startedAt: now,
       falling: false,
+      hitStylus: false,
     });
     state.nextDripLane = (lane + 1) % splatterSites.length;
     state.nextDripAt = now + interval;
@@ -1220,24 +1292,43 @@ function updateCrustedBlocks() {
           ? `The single drip lane is warning over ${target.edge}. This segment will crust briefly.`
           : slowCure
             ? `Slow-cure crack ${lane + 1} glows at ${target.edge}. Plan your next checkpoint activation.`
+            : pressureSap
+              ? `Pressure crack ${lane + 1} flashes at ${target.edge}. Clamp briefly before the fast drip hardens.`
           : `The crack above the ${target.edge} sill is glowing. A drip is coming next.`,
     );
   }
 
   const previousBlockCount = state.resinBlocks.length;
   const fallingDrips = [];
+  const stylus = pressureSap && state.active ? project(state.pointer) : null;
   for (const drip of state.resinDrips) {
     const elapsed = now - drip.startedAt;
     drip.falling = elapsed >= warningDuration;
     drip.y = drip.falling
       ? 205 + ((elapsed - warningDuration) / 1000) * dripSpeed
       : 205;
+    if (
+      pressureSap &&
+      state.active &&
+      drip.falling &&
+      !drip.hitStylus &&
+      Math.hypot(stylus.x - drip.x, stylus.y - drip.y) <= RESIN_DRIP_RADIUS + 8
+    ) {
+      drip.hitStylus = true;
+      state.integrity = clamp(state.integrity - PRESSURE_DRIP_DAMAGE, 0, 100);
+      if (state.integrity === 0) {
+        losePhase();
+        return;
+      }
+      const remainingPips = Math.ceil(state.integrity / PRESSURE_DRIP_DAMAGE);
+      setStatus(`Fast resin struck the stylus: ${remainingPips} hull pip${remainingPips === 1 ? "" : "s"} left.`);
+    }
     if (drip.y >= drip.targetY) {
       const hardenedSite = splatterSites[drip.lane];
       state.resinBlocks.push({
         x: drip.x,
         y: drip.targetY,
-        radius: CRUSTED_BLOCK_RADIUS,
+        radius: blockRadius,
         thawsAt: now + blockDuration,
       });
       state.resinBlocksCreated += 1;
@@ -1250,7 +1341,9 @@ function updateCrustedBlocks() {
             ? `Resin hardened on ${hardenedSite.edge}. Finish the open segments and wait for this block to thaw.`
             : slowCure
               ? `Slow-cure resin sealed ${hardenedSite.edge} for ${Math.ceil(blockDuration / 1000)} seconds.`
-            : "A drip hardened on the sill. Route around the amber block until it thaws.",
+            : pressureSap
+              ? `Pressurized sap hardened at the ${hardenedSite.edge}. Release the clamp until this cluster thaws.`
+              : "A drip hardened on the sill. Route around the amber block until it thaws.",
       );
     } else {
       fallingDrips.push(drip);
@@ -1267,6 +1360,8 @@ function updateCrustedBlocks() {
           ? "The hardened split-path segment cleared. Re-enter that trace when ready."
           : slowCure
             ? "Slow-cure crust released the checkpoint. The seal trace can continue."
+          : pressureSap
+            ? "The sap cluster softened. Re-clamp this segment when ready."
           : "An amber block thawed. That perimeter edge is clear again.",
     );
   }
@@ -1620,6 +1715,15 @@ function losePhase() {
       "<li>Retry Phase 21 with four hull pips.</li><li>Follow each glowing rail to predict where its drip will drift.</li><li>Trace the polygon only while the stylus is inside the amber wall boundary.</li>";
     dialogAction.textContent = "Retry Phase 21";
     setStatus("Hull integrity depleted by drifting resin. Phase 21 failed.");
+  } else if (currentPhase().number === 22) {
+    dialogEyebrow.textContent = "HULL INTEGRITY LOST";
+    dialogTitle.textContent = "Pressurized sap breached the clamp";
+    dialogCopy.textContent =
+      "Fast resin emptied the hull. Release the linkage clamp before a falling drip reaches the stylus, and route around hardened clusters until they soften.";
+    dialogInstructions.innerHTML =
+      "<li>Retry Phase 22 with four hull pips.</li><li>Use short clamps at the fixed 2.5× ratio; the narrow wall corridor rejects overshoots.</li><li>Watch fast-drip warnings and wait for hardened clusters to thaw.</li>";
+    dialogAction.textContent = "Retry Phase 22";
+    setStatus("Hull integrity depleted by pressurized sap. Phase 22 failed.");
   } else {
     dialogEyebrow.textContent = "LINKAGE OVERLOAD";
     dialogTitle.textContent = "Tension maxed out";
@@ -1696,8 +1800,12 @@ function endActivation() {
       );
     }
   }
+  const releasedPressureClamp = currentPhase().number === 22 && state.active;
   state.active = false;
   state.previousSample = null;
+  if (releasedPressureClamp && !state.won && !state.lost) {
+    setStatus("Linkage clamp released. Check the glowing cluster and choose a clear segment.");
+  }
 }
 
 function finishPhase() {
@@ -1826,12 +1934,18 @@ function finishPhase() {
       `You traced the dense amber loop through the three-drip rhythm and broke the gate with ${Math.ceil(state.integrity / FRACTURE_DRIP_DAMAGE)} hull pip${Math.ceil(state.integrity / FRACTURE_DRIP_DAMAGE) === 1 ? "" : "s"} remaining.`;
     dialogInstructions.innerHTML =
       "<li>All twenty calibration phases are complete.</li><li>Replay Phase 20 to practice the fracture-gate reversal timing.</li>";
-  } else {
+  } else if (phase.number === 21) {
     dialogTitle.textContent = "Finale breach sealed";
     dialogCopy.textContent =
       `You traced the sharp polygon inside the wall's reach, read the lateral resin rails, and reversed both belts every third activation with ${Math.ceil(state.integrity / FINALE_DRIP_DAMAGE)} hull pip${Math.ceil(state.integrity / FINALE_DRIP_DAMAGE) === 1 ? "" : "s"} remaining.`;
     dialogInstructions.innerHTML =
       "<li>All twenty-one calibration phases are complete.</li><li>Replay Phase 21 to practice tracking the drifting resin rails.</li>";
+  } else {
+    dialogTitle.textContent = "Pressurized sap routed";
+    dialogCopy.textContent =
+      `You traced the tight polygon at ${currentScale().toFixed(1)}×, used brief linkage clamps around hardened clusters, and reversed both adjacent conveyors every third activation with ${Math.ceil(state.integrity / PRESSURE_DRIP_DAMAGE)} hull pip${Math.ceil(state.integrity / PRESSURE_DRIP_DAMAGE) === 1 ? "" : "s"} remaining.`;
+    dialogInstructions.innerHTML =
+      "<li>All twenty-two calibration phases are complete.</li><li>Replay Phase 22 to practice the fast-drip clamp timing.</li>";
   }
   dialogAction.textContent = phase.number < PHASES.length
     ? `Continue to Phase ${phase.number + 1}`
@@ -2004,6 +2118,11 @@ function showTutorial() {
       "Trace the sharp-sided polygon inside the marked wall reach while ceiling resin drifts laterally along three telegraph rails.";
     dialogInstructions.innerHTML =
       "<li>Follow each rail's glowing arrow to predict the drop's sideways path as it falls.</li><li>Keep the projected stylus inside the amber wall boundary; leaving reach breaks the trace.</li><li>Protect your hull and reverse both adjacent conveyors every third activation.</li>";
+  } else if (phase.number === 22) {
+    dialogCopy.textContent =
+      "Trace the sharp polygon at a fixed 2.5× scale while pressurized drips harden temporary clusters across the wall. Short clamp strokes help control the tight projection corridor.";
+    dialogInstructions.innerHTML =
+      "<li>Hold the mouse or Space briefly to clamp and trace a short segment; release at each sharp turn.</li><li>Fast amber drips harden into wall clusters. Trace open segments and return after each cluster softens.</li><li>Stay inside the narrow 2.5× wall corridor, protect the hull, and count the third-activation conveyor flips.</li>";
   } else if (phase.number === 8) {
     dialogCopy.textContent =
       "Follow the tight projected corridor one short activation burst at a time. Release at every corner before starting the next segment.";
@@ -2128,6 +2247,7 @@ function lockTutorial() {
   if (phase.number === 19) state.nextDripAt = performance.now() + SLOW_CURE_FIRST_DRIP_MS;
   if (phase.number === 20) state.nextDripAt = performance.now() + FRACTURE_FIRST_DRIP_MS;
   if (phase.number === 21) state.nextDripAt = performance.now() + FINALE_FIRST_DRIP_MS;
+  if (phase.number === 22) state.nextDripAt = performance.now() + PRESSURE_FIRST_DRIP_MS;
   setStatus(
     phase.number === 1
       ? "Tutorial locked. Trace the straight blueprint line onto the wall."
@@ -2169,6 +2289,8 @@ function lockTutorial() {
                                           ? "Trace the dense loop; read the three-drip rhythm and time the reversal guard."
                                         : phase.number === 21
                                           ? "Trace inside wall reach; follow lateral drips and reverse both belts every third activation."
+                                        : phase.number === 22
+                                          ? "Fixed 2.5× ratio · brief clamps · fast resin clusters thaw in 4.5s · belt flip every 3"
                                           : "Trace all five checkpoints through the narrow corridor; plan around long-lived crusts and the third-activation reversal.",
   );
 }
@@ -2343,6 +2465,8 @@ function drawBlueprint() {
         ? "DENSE FRACTURE LOOP · THREE-DRIP RHYTHM"
         : phase.number === 21
           ? "FINAL POLYGON · FOLLOW THE DRIFT RAILS"
+          : phase.number === 22
+            ? "PRESSURIZED SAP · CLAMP EACH TIGHT POLYGON TURN"
         : "MINIATURE BLUEPRINT",
     74,
     235,
@@ -2493,6 +2617,14 @@ function drawBlueprint() {
       "#edc27c",
       9,
     );
+  } else if (phase.number === 22) {
+    label(
+      `PRESSURE CLAMP ${state.active ? "ENGAGED" : "RELEASED"} · CLUSTER ${state.nextDripLane + 1}/5`,
+      75,
+      462,
+      "#edc27c",
+      9,
+    );
   }
   label(
     phase.number === 1
@@ -2535,6 +2667,8 @@ function drawBlueprint() {
                         ? "DENSE LOOP · TRACE EVERY SEGMENT · SURVIVE THE DRIP CYCLE"
                         : phase.number === 21
                           ? "SHARP POLYGON · STAY WITHIN WALL REACH"
+                          : phase.number === 22
+                            ? "SHORT CLAMPS · AVOID HARDENED CLUSTERS · 2.5×"
                       : `CHECKPOINTS ${state.checkpointIndex}/6 · RECOVER WALL OVERSHOOTS`,
     74,
     496,
@@ -2545,6 +2679,64 @@ function drawBlueprint() {
 
 function drawResinTelegraphs() {
   const phase = currentPhase();
+  if (phase.number === 22) {
+    const warningDrip = state.resinDrips.find((drip) => !drip.falling);
+    const warningLane = warningDrip ? warningDrip.lane : state.nextDripLane;
+    context.save();
+    for (let lane = 0; lane < PRESSURE_CLUSTER_SITES.length; lane += 1) {
+      const target = PRESSURE_CLUSTER_SITES[lane];
+      const isWarning = lane === warningLane;
+      const glow = context.createLinearGradient(target.x, 184, target.x, target.y);
+      glow.addColorStop(0, isWarning ? "rgba(255, 180, 70, 0.24)" : "rgba(255, 180, 70, 0.025)");
+      glow.addColorStop(1, isWarning ? "rgba(255, 180, 70, 0.1)" : "rgba(255, 180, 70, 0.02)");
+      context.fillStyle = glow;
+      context.fillRect(target.x - 12, 184, 24, target.y - 184);
+      context.strokeStyle = isWarning
+        ? "rgba(255, 194, 91, 0.98)"
+        : "rgba(223, 166, 91, 0.4)";
+      context.shadowColor = isWarning ? "rgba(255, 171, 56, 0.72)" : "transparent";
+      context.shadowBlur = isWarning ? 13 : 0;
+      context.lineWidth = 2;
+      context.beginPath();
+      context.moveTo(target.x - 13, 133);
+      context.lineTo(target.x - 6, 141);
+      context.lineTo(target.x - 10, 149);
+      context.lineTo(target.x + 2, 156);
+      context.lineTo(target.x - 1, 164);
+      context.lineTo(target.x + 12, 174);
+      context.stroke();
+      context.setLineDash([4, 5]);
+      context.beginPath();
+      context.arc(target.x, target.y, PRESSURE_CLUSTER_RADIUS, 0, Math.PI * 2);
+      context.stroke();
+      context.setLineDash([]);
+    }
+    for (const drip of state.resinDrips) {
+      context.strokeStyle = "rgba(255, 195, 91, 0.5)";
+      context.lineWidth = drip.falling ? 6 : 2;
+      context.beginPath();
+      context.moveTo(drip.x, 190);
+      context.lineTo(drip.x, drip.y - 8);
+      context.stroke();
+      context.fillStyle = "#ffc65c";
+      context.shadowColor = "#ffae3d";
+      context.shadowBlur = drip.falling ? 18 : 10;
+      context.beginPath();
+      context.ellipse(
+        drip.x,
+        drip.y,
+        drip.falling ? 8 : 5,
+        drip.falling ? 13 : 7,
+        0,
+        0,
+        Math.PI * 2,
+      );
+      context.fill();
+    }
+    context.restore();
+    label("PRESSURIZED SAP · FAST WARNINGS · CLUSTERS THAW AFTER 4.5s", 700, 192, "#edc27c", 10);
+    return;
+  }
   if (phase.number === 21) {
     const warningLanes = new Set(
       state.resinDrips.filter((drip) => !drip.falling).map((drip) => drip.lane),
@@ -3359,6 +3551,9 @@ function drawWall() {
   if (phase.number === 19) {
     drawCorridorWalls(path, phase.wallTolerance, "rgba(255, 190, 109, 0.84)");
   }
+  if (phase.number === 22) {
+    drawCorridorWalls(path, phase.wallTolerance, "rgba(255, 142, 84, 0.9)");
+  }
   context.restore();
 
   for (const wallPath of wallPaths) {
@@ -3421,11 +3616,13 @@ function drawWall() {
                                                 ? `FRACTURE GATE · HULL ${Math.ceil(state.integrity / FRACTURE_DRIP_DAMAGE)}/4 PIPS · THREE-DRIP CYCLE`
                                                 : phase.number === 21
                                                   ? `FINALE BREACH · HULL ${Math.ceil(state.integrity / FINALE_DRIP_DAMAGE)}/4 PIPS · RAIL ${state.nextDripLane + 1}/3`
+                                                    : phase.number === 22
+                                                      ? `PRESSURE SAP · ${Math.ceil(state.integrity / PRESSURE_DRIP_DAMAGE)}/4 HULL PIPS · CLUSTER ${state.nextDripLane + 1}/5`
                     : phase.number === 8
                       ? "NARROW CORRIDOR · RELEASE AT EACH CORNER"
                       : `CHECKPOINTS ${state.checkpointIndex}/6 · TENSION ${Math.round(state.tension)}%`,
     672,
-    496,
+    [21, 22].includes(phase.number) ? 514 : 496,
     "#d8c28f",
     11,
   );
@@ -3480,7 +3677,7 @@ function drawWall() {
       8,
     );
   }
-  if ([13, 16, 18, 19].includes(phase.number)) {
+  if ([13, 16, 18, 19, 22].includes(phase.number)) {
     const now = performance.now();
     for (const block of state.resinBlocks) {
       const secondsLeft = Math.ceil(Math.max(0, block.thawsAt - now) / 1000);
@@ -3570,6 +3767,8 @@ function drawLinkage() {
 
   const pointerColor = phase.number === 16 && state.nodeLatched
     ? "#f3bd61"
+    : phase.number === 22 && state.active
+      ? "#ffbf58"
     : phase.number === 6 && state.activeNode === 1
       ? "#e1a8ff"
     : phase.number === 9 && state.overshooting
@@ -3608,6 +3807,14 @@ function drawLinkage() {
       pointerColor,
       10,
     );
+  } else if (phase.number === 22) {
+    label(
+      state.active ? "CLAMP ENGAGED · SHORT STROKE" : "CLAMP RELEASED",
+      state.pointer.x + 15,
+      state.pointer.y - 12,
+      pointerColor,
+      10,
+    );
   }
   label(
     phase.number === 2
@@ -3641,6 +3848,8 @@ function drawLinkage() {
                 ? `SPLIT PATH ${state.splitPathIndex + 1}/2 · ${currentScale().toFixed(1)}×`
                 : phase.number === 19
                   ? `SEAL LINKAGE · ${currentScale().toFixed(1)}×`
+                  : phase.number === 22
+                    ? `PRESSURE CLAMP · FIXED ${currentScale().toFixed(1)}×`
           : `2-NODE LINKAGE · ${currentScale().toFixed(1)}×`,
     446,
     286,
@@ -3713,7 +3922,7 @@ function drawActivationPips() {
 
 function drawConveyor() {
   const direction = state.beltReversed ? -1 : 1;
-  if ([3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21].includes(currentPhase().number)) {
+  if ([3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22].includes(currentPhase().number)) {
     drawActivationPips();
     drawBelt(680, 572, 210, direction, `BELT A · ${direction > 0 ? "→" : "←"}`);
     drawBelt(912, 572, 210, -direction, `BELT B · ${direction > 0 ? "←" : "→"}`);
@@ -3755,6 +3964,8 @@ function drawHud() {
                       ? "FRACTURE HULL BREACH"
                       : phase.number === 21
                         ? "FINALE HULL BREACH"
+                        : phase.number === 22
+                          ? "PRESSURE HULL BREACH"
           : "LINKAGE OVERLOAD"
       : state.won
         ? "TRACE COMPLETE"
@@ -3798,7 +4009,9 @@ function drawHud() {
                                             ? "BREAK THE CAVERN SEAL"
                                             : phase.number === 20
                                               ? "SURVIVE THE FRACTURE GATE"
-                                              : "BREACH THE FINALE",
+                                              : phase.number === 21
+                                                ? "BREACH THE FINALE"
+                                                : "CLAMP THROUGH PRESSURIZED SAP",
     72,
     99,
   );
@@ -3826,6 +4039,8 @@ function drawHud() {
           ? `DRIP CYCLE ${state.fractureCycle} · BEAT ${state.nextDripLane + 1}/3 · REVERSAL IN ${next}`
           : phase.number === 21
             ? `DRIFT CYCLE ${state.finaleCycle} · RAIL ${state.nextDripLane + 1}/3 · REVERSAL IN ${next}`
+            : phase.number === 22
+              ? `FIXED ${currentScale().toFixed(1)}× · CLUSTER ${state.nextDripLane + 1}/5 · REVERSAL IN ${next}`
         : phase.number === 19
           ? `SEAL CHECKPOINT ${state.checkpointIndex}/5 · REVERSAL IN ${next}`
       : state.tutorialLocked
@@ -3848,7 +4063,7 @@ function drawHud() {
     context.roundRect(922, 154, 192 * (state.tension / 100), 8, 4);
     context.fill();
   }
-  if ([12, 14, 17, 20, 21].includes(phase.number)) {
+  if ([12, 14, 17, 20, 21, 22].includes(phase.number)) {
     const integrityColor = state.integrity <= 35 ? "#ff6258" : "#f3bd61";
     label(
       phase.number === 12
@@ -3857,6 +4072,8 @@ function drawHud() {
           ? `HULL ${state.integrity}% · ${Math.ceil(state.integrity / FRACTURE_DRIP_DAMAGE)}/4 PIPS`
           : phase.number === 21
             ? `HULL ${state.integrity}% · ${Math.ceil(state.integrity / FINALE_DRIP_DAMAGE)}/4 PIPS`
+            : phase.number === 22
+              ? `HULL ${state.integrity}% · ${Math.ceil(state.integrity / PRESSURE_DRIP_DAMAGE)}/4 PIPS`
           : `HULL INTEGRITY ${state.integrity}%`,
       922,
       145,
@@ -3922,6 +4139,8 @@ function drawHud() {
                                           ? "Trace the dense loop · dodge each three-drip burst · time the reversal guard"
                                         : phase.number === 21
                                           ? "Trace inside wall reach · follow the moving rail arrows · paired belts flip every 3"
+                                        : phase.number === 22
+                                          ? "Fixed 2.5× · brief clamps · route around hardened clusters · paired belts flip every 3"
                                           : "Trace checkpoints in order · narrow projected corridor · slow-cure blocks last 9.5s",
     72,
     642,
