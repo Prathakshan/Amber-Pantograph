@@ -121,6 +121,24 @@ const VISCOUS_DRIP_DAMAGE = 25;
 const VISCOUS_SLOW_DURATION_MS = 2200;
 const VISCOUS_SLOWED_SPEED = 70;
 const VISCOUS_DRIP_LANES = [760, 850, 960];
+const RAZOR_SCALE = 4;
+const RAZOR_BLUEPRINT_CENTER = { x: 340, y: 360 };
+const RAZOR_WALL_CENTER = { x: 895, y: 368 };
+const RAZOR_FIRST_WAVE_MS = 1400;
+const RAZOR_DRIP_WARNING_MS = 900;
+const RAZOR_WAVE_INTERVAL_MS = 4600;
+const RAZOR_SWEEP_DURATION_MS = 2200;
+const RAZOR_DRIP_DAMAGE = 25;
+const RAZOR_CORNER_RAILS = [
+  { label: "NW", startX: 660, startY: 226, endX: 730, endY: 310 },
+  { label: "NE", startX: 1130, startY: 226, endX: 1060, endY: 310 },
+  { label: "SE", startX: 1130, startY: 426, endX: 1060, endY: 510 },
+  { label: "SW", startX: 660, startY: 426, endX: 730, endY: 510 },
+];
+const RAZOR_WAVE_PAIRS = [
+  [0, 2],
+  [1, 3],
+];
 const PRESSURE_SCALE = 2.5;
 const PRESSURE_FIRST_DRIP_MS = 1350;
 const PRESSURE_DRIP_WARNING_MS = 650;
@@ -552,6 +570,23 @@ const PHASES = [
     wallTolerance: 22,
     completionThreshold: 0.9,
   },
+  {
+    number: 26,
+    name: "Razor Scale",
+    inputPath: [
+      { x: 340, y: 360 },
+      { x: 390, y: 385 },
+      { x: 340, y: 386 },
+      { x: 290, y: 385 },
+      { x: 290, y: 335 },
+      { x: 340, y: 334 },
+      { x: 390, y: 335 },
+      { x: 390, y: 385 },
+    ],
+    inputTolerance: 5,
+    wallTolerance: 20,
+    completionThreshold: 0.9,
+  },
 ];
 
 const state = {
@@ -591,6 +626,8 @@ const state = {
   effectorSlowUntil: 0,
   lastEffectorMoveAt: 0,
   viscousDripsPassed: 0,
+  razorWaves: 0,
+  razorWavesCleared: 0,
   integrity: 100,
   nodeLatched: false,
   nodeLocks: 0,
@@ -627,6 +664,7 @@ function currentScale() {
   if (currentPhase().number === 17) return PENDULUM_SCALE;
   if (currentPhase().number === 22) return PRESSURE_SCALE;
   if (currentPhase().number === 24) return VISCOUS_SCALE;
+  if (currentPhase().number === 26) return RAZOR_SCALE;
   return [3, 7, 10].includes(currentPhase().number)
     ? SCALE_MULTIPLIERS[state.scaleIndex]
     : SCALE;
@@ -639,6 +677,12 @@ function currentPivot(scale = currentScale()) {
     return {
       x: (phase.wallCrossing.x + scale * crossing.x) / (1 + scale),
       y: (phase.wallCrossing.y + scale * crossing.y) / (1 + scale),
+    };
+  }
+  if (phase.number === 26) {
+    return {
+      x: (RAZOR_WALL_CENTER.x + scale * RAZOR_BLUEPRINT_CENTER.x) / (1 + scale),
+      y: (RAZOR_WALL_CENTER.y + scale * RAZOR_BLUEPRINT_CENTER.y) / (1 + scale),
     };
   }
   if (phase.number !== 4) return { x: PIVOT_X, y: PIVOT_Y };
@@ -701,7 +745,7 @@ function nearestPathSegment(point) {
       phase.nodeSequence[nearest.segment] !== state.activeNode;
     const previousSegment = state.previousSample ? state.previousSample.segment : null;
     const tiedTracePrefersCandidate =
-      [7, 10, 23, 24].includes(phase.number) &&
+      [7, 10, 23, 24, 26].includes(phase.number) &&
       nearest &&
       Math.abs(distance - nearest.distance) < 0.001 &&
       previousSegment !== null &&
@@ -774,6 +818,14 @@ function phaseComplete() {
       state.integrity > 0 &&
       state.viscousDripsPassed > 0 &&
       state.resinDrips.length === 0 &&
+      state.coverage.every((segment) => segmentProgress(segment) >= phase.completionThreshold)
+    );
+  }
+  if (phase.number === 26) {
+    return (
+      state.activations >= 3 &&
+      state.integrity > 0 &&
+      state.razorWavesCleared >= 1 &&
       state.coverage.every((segment) => segmentProgress(segment) >= phase.completionThreshold)
     );
   }
@@ -907,13 +959,15 @@ function samplePointer() {
     }
     return;
   }
-  if ([19, 22].includes(phase.number) && nearest.distance * currentScale() > phase.wallTolerance) {
+  if ([19, 22, 26].includes(phase.number) && nearest.distance * currentScale() > phase.wallTolerance) {
     state.previousSample = null;
     state.traceBreak = true;
     setStatus(
       phase.number === 22
         ? "Pressure trace overshot the wall corridor. Release the clamp and re-center before tracing."
-        : "Stylus angle left the narrow wall corridor. Feather back onto the highlighted checkpoint line.",
+        : phase.number === 26
+          ? "Razor scale slip: micro-adjust back into the narrow 4.0× corridor."
+          : "Stylus angle left the narrow wall corridor. Feather back onto the highlighted checkpoint line.",
     );
     return;
   }
@@ -943,7 +997,7 @@ function samplePointer() {
 
   const output = project(state.pointer);
   if (
-    phase.number === 21 &&
+    [21, 26].includes(phase.number) &&
     (output.x < CAVERN_BOUNDS.left ||
       output.x > CAVERN_BOUNDS.right ||
       output.y < CAVERN_BOUNDS.top ||
@@ -1141,6 +1195,8 @@ function beginActivation() {
       state.effectorSlowUntil = 0;
       state.lastEffectorMoveAt = 0;
       setStatus(`Activation ${state.activations}: both belts reversed and effector momentum restored.`);
+    } else if (currentPhase().number === 26) {
+      setStatus(`Activation ${state.activations}: adjacent conveyors reversed; the next corner-drip wave flips direction.`);
     } else if ([3, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 21, 22].includes(currentPhase().number)) {
       setStatus(`Activation ${state.activations}: both adjacent belts reversed. All three pips lit.`);
     } else {
@@ -1179,6 +1235,8 @@ function beginActivation() {
               ? `Activation ${state.activations}. Track both drifts and reserve the clear beat for your next trace.`
             : currentPhase().number === 24
               ? `Activation ${state.activations}. Trace through the hardening drips; the third reversal restores momentum.`
+            : currentPhase().number === 26
+              ? `Activation ${state.activations}. Micro-adjust at ${RAZOR_SCALE.toFixed(1)}× and watch the outer wall corners.`
             : currentPhase().number === 8
               ? `Short burst ${state.activations}. Trace one corridor segment, then release at the corner.`
               : `Pantograph activated (${state.activations}). Trace the miniature line.`,
@@ -1818,6 +1876,87 @@ function updateViscousDrips() {
   if (phaseComplete()) finishPhase();
 }
 
+function updateRazorDrips() {
+  if (currentPhase().number !== 26 || !state.tutorialLocked || state.won || state.lost) return;
+
+  const now = performance.now();
+  if (!state.nextDripAt) state.nextDripAt = now + RAZOR_FIRST_WAVE_MS;
+  if (now >= state.nextDripAt) {
+    const pairIndex = state.razorWaves % RAZOR_WAVE_PAIRS.length;
+    const wave = state.razorWaves + 1;
+    const reversedSweep = state.beltReversed;
+    const pair = RAZOR_WAVE_PAIRS[pairIndex];
+    for (const lane of pair) {
+      const rail = RAZOR_CORNER_RAILS[lane];
+      state.resinDrips.push({
+        lane,
+        wave,
+        x: reversedSweep ? rail.endX : rail.startX,
+        y: reversedSweep ? rail.endY : rail.startY,
+        fromX: reversedSweep ? rail.endX : rail.startX,
+        fromY: reversedSweep ? rail.endY : rail.startY,
+        toX: reversedSweep ? rail.startX : rail.endX,
+        toY: reversedSweep ? rail.startY : rail.endY,
+        startedAt: now,
+        falling: false,
+        hitStylus: false,
+      });
+    }
+    state.razorWaves = wave;
+    state.nextDripLane = (pairIndex + 1) % RAZOR_WAVE_PAIRS.length;
+    state.nextDripAt = now + RAZOR_WAVE_INTERVAL_MS;
+    const corners = pair.map((lane) => RAZOR_CORNER_RAILS[lane].label).join(" & ");
+    setStatus(
+      `Corner wave ${wave}: moving drips pressuring ${corners}${reversedSweep ? " (reversed)" : ""}.`,
+    );
+  }
+
+  const activeDrops = [];
+  const previousWaves = new Set(state.resinDrips.map((drip) => drip.wave));
+  const clearedBefore = state.razorWavesCleared;
+  const stylus = state.active ? project(state.pointer) : null;
+  for (const drip of state.resinDrips) {
+    const elapsed = now - drip.startedAt;
+    drip.falling = elapsed >= RAZOR_DRIP_WARNING_MS;
+    const t = drip.falling
+      ? (elapsed - RAZOR_DRIP_WARNING_MS) / RAZOR_SWEEP_DURATION_MS
+      : 0;
+    if (t >= 1) continue;
+    drip.x = drip.fromX + (drip.toX - drip.fromX) * t;
+    drip.y = drip.fromY + (drip.toY - drip.fromY) * t;
+    activeDrops.push(drip);
+
+    if (
+      state.active &&
+      drip.falling &&
+      !drip.hitStylus &&
+      Math.hypot(stylus.x - drip.x, stylus.y - drip.y) <= RESIN_DRIP_RADIUS + 6
+    ) {
+      drip.hitStylus = true;
+      state.integrity = clamp(state.integrity - RAZOR_DRIP_DAMAGE, 0, 100);
+      if (state.integrity === 0) {
+        losePhase();
+        return;
+      }
+      const remainingPips = Math.ceil(state.integrity / RAZOR_DRIP_DAMAGE);
+      setStatus(
+        `Corner drip hit the razor stylus: ${remainingPips} hull pip${remainingPips === 1 ? "" : "s"} left.`,
+      );
+    }
+  }
+  state.resinDrips = activeDrops;
+  const activeWaves = new Set(activeDrops.map((drip) => drip.wave));
+  for (const wave of previousWaves) {
+    if (!activeWaves.has(wave)) {
+      state.razorWavesCleared = Math.max(state.razorWavesCleared, wave);
+    }
+  }
+  if (state.razorWavesCleared > clearedBefore) {
+    setStatus(`Corner wave ${state.razorWavesCleared} cleared. Keep connecting the outer wall nodes.`);
+  }
+  if (phaseComplete()) finishPhase();
+}
+
 function updateCounterCurrentDrips() {
   if (currentPhase().number !== 15 || !state.tutorialLocked || state.won || state.lost) return;
 
@@ -1973,6 +2112,15 @@ function losePhase() {
       "<li>Retry Phase 24 with four hull pips and a fresh 2.2× trace.</li><li>A falling hardening drip hit the active stylus; release during its warning and crossing.</li><li>Use every third-activation reversal to clear viscous drag and recover movement speed.</li>";
     dialogAction.textContent = "Retry Phase 24";
     setStatus("Hardening drips depleted the hull. Phase 24 failed.");
+  } else if (currentPhase().number === 26) {
+    dialogEyebrow.textContent = "HULL INTEGRITY LOST";
+    dialogTitle.textContent = "Corner drips breached the razor trace";
+    dialogCopy.textContent =
+      "Moving drips caught the active stylus on the outer wall corners. Use fine blueprint micro-adjustments at 4.0× and release while a warned corner wave crosses.";
+    dialogInstructions.innerHTML =
+      "<li>Retry Phase 26 with four hull pips and a fresh 4.0× corner trace.</li><li>Arrow keys step 2 px at a time for micro-adjustments inside the razor corridor.</li><li>Every third activation reverses both adjacent conveyors and flips the next wave direction.</li>";
+    dialogAction.textContent = "Retry Phase 26";
+    setStatus("Corner drips depleted the hull. Phase 26 failed.");
   } else {
     dialogEyebrow.textContent = "LINKAGE OVERLOAD";
     dialogTitle.textContent = "Tension maxed out";
@@ -2207,9 +2355,15 @@ function finishPhase() {
       `You completed the scaled wall trace at ${VISCOUS_SCALE.toFixed(1)}×, kept the hull intact, and recovered effector momentum through the third-activation conveyor reversals.`;
     dialogInstructions.innerHTML =
       "<li>All twenty-four calibration phases are complete.</li><li>Replay Phase 24 to practice the hardening-drip timing.</li>";
+  } else if (phase.number === 26) {
+    dialogTitle.textContent = "Razor scale mastered";
+    dialogCopy.textContent =
+      `You micro-adjusted through the ${RAZOR_SCALE.toFixed(1)}× projection, connected every outer corner node between moving drips, and survived with ${Math.ceil(state.integrity / RAZOR_DRIP_DAMAGE)} hull pip${Math.ceil(state.integrity / RAZOR_DRIP_DAMAGE) === 1 ? "" : "s"} remaining.`;
+    dialogInstructions.innerHTML =
+      "<li>Phase 26 — Razor Scale complete.</li><li>Replay Phase 26 to sharpen your extreme-ratio micro-adjustments.</li>";
   }
-  dialogAction.textContent = phase.number < PHASES.length
-    ? `Continue to Phase ${phase.number + 1}`
+  dialogAction.textContent = state.phaseIndex < PHASES.length - 1
+    ? `Continue to Phase ${PHASES[state.phaseIndex + 1].number}`
     : `Replay Phase ${phase.number}`;
   overlay.hidden = false;
   setStatus(`Blueprint complete. Phase ${phase.number} cleared!`);
@@ -2237,6 +2391,8 @@ function showTutorial() {
   state.effectorSlowUntil = 0;
   state.lastEffectorMoveAt = 0;
   state.viscousDripsPassed = 0;
+  state.razorWaves = 0;
+  state.razorWavesCleared = 0;
   state.integrity = 100;
   state.nodeLatched = false;
   state.nodeLocks = 0;
@@ -2399,6 +2555,11 @@ function showTutorial() {
       `Trace the scaled wall pattern at a fixed ${VISCOUS_SCALE.toFixed(1)}× ratio while hardening resin falls through the cavern. Contact slows effector movement and drains hull integrity.`;
     dialogInstructions.innerHTML =
       "<li>Follow each glowing crack; release activation before its drip crosses the projected stylus.</li><li>A hit costs one hull pip and limits effector movement for 2.2 seconds.</li><li>Every third activation reverses both conveyors and restores momentum. Finish every segment with hull integrity remaining.</li>";
+  } else if (phase.number === 26) {
+    dialogCopy.textContent =
+      `Extreme ${RAZOR_SCALE.toFixed(1)}× ratio demands micro-adjustments on the blueprint tracer. Moving drips pressure the outer wall corners while you connect nodes.`;
+    dialogInstructions.innerHTML =
+      `<li><strong>Micro-adjust:</strong> every 1 px on the blueprint projects ${RAZOR_SCALE.toFixed(0)} px onto the wall; arrow keys step 2 px for precision.</li><li><strong>Corner drips:</strong> alternating waves sweep diagonally across the NW/SE and NE/SW outer corners; release before impact.</li><li><strong>Conveyors:</strong> every third activation reverses both adjacent conveyors and flips the next corner wave direction.</li>`;
   } else if (phase.number === 8) {
     dialogCopy.textContent =
       "Follow the tight projected corridor one short activation burst at a time. Release at every corner before starting the next segment.";
@@ -2526,6 +2687,7 @@ function lockTutorial() {
   if (phase.number === 22) state.nextDripAt = performance.now() + PRESSURE_FIRST_DRIP_MS;
   if (phase.number === 23) state.nextDripAt = performance.now() + TWIN_DRIFT_FIRST_WAVE_MS;
   if (phase.number === 24) state.nextDripAt = performance.now() + VISCOUS_FIRST_DRIP_MS;
+  if (phase.number === 26) state.nextDripAt = performance.now() + RAZOR_FIRST_WAVE_MS;
   setStatus(
     phase.number === 1
       ? "Tutorial locked. Trace the straight blueprint line onto the wall."
@@ -2573,6 +2735,8 @@ function lockTutorial() {
                                           ? "Twin drifts locked: trace between opposing sweeps · paired belts reverse every 3"
                                         : phase.number === 24
                                           ? `Viscous Lock · ${VISCOUS_SCALE.toFixed(1)}× · third reversal restores momentum`
+                                        : phase.number === 26
+                                          ? `Razor Scale · ${RAZOR_SCALE.toFixed(1)}× · micro-adjust around moving corner drips`
                                           : "Trace all five checkpoints through the narrow corridor; plan around long-lived crusts and the third-activation reversal.",
   );
 }
@@ -2770,6 +2934,8 @@ function drawBlueprint() {
             ? "TWIN DRIFTS · TIME THE MULTI-ARM TRACE"
           : phase.number === 24
             ? "VISCOUS LOCK · TRACE THROUGH THE HARDENING DRIPS"
+          : phase.number === 26
+            ? `RAZOR SCALE · ${RAZOR_SCALE.toFixed(1)}× MICRO-ADJUSTMENT`
         : "MINIATURE BLUEPRINT",
     74,
     235,
@@ -2947,6 +3113,14 @@ function drawBlueprint() {
       slowed ? "#ffb178" : "#edc27c",
       9,
     );
+  } else if (phase.number === 26) {
+    label(
+      `EXTREME ${RAZOR_SCALE.toFixed(1)}× · 1 PX = 4 PX WALL · CORNER WAVES CLEARED: ${state.razorWavesCleared}`,
+      75,
+      462,
+      "#edc27c",
+      9,
+    );
   }
   label(
     phase.number === 1
@@ -2995,6 +3169,8 @@ function drawBlueprint() {
                             ? "MULTI-ARM BLUEPRINT · TRACE BETWEEN OPPOSING DRIFTS"
                           : phase.number === 24
                             ? "2.2× WALL TRACE · RELEASE DURING WARNED DRIPS"
+                          : phase.number === 26
+                            ? "4.0× MICRO-TRACE · CONNECT OUTER CORNER NODES"
                       : `CHECKPOINTS ${state.checkpointIndex}/6 · RECOVER WALL OVERSHOOTS`,
     74,
     496,
@@ -3005,6 +3181,74 @@ function drawBlueprint() {
 
 function drawResinTelegraphs() {
   const phase = currentPhase();
+  if (phase.number === 26) {
+    const warningLanes = new Set(
+      state.resinDrips.filter((drip) => !drip.falling).map((drip) => drip.lane),
+    );
+    const nextPair = RAZOR_WAVE_PAIRS[state.nextDripLane % RAZOR_WAVE_PAIRS.length];
+    const reversedSweep = state.beltReversed;
+    context.save();
+    for (let lane = 0; lane < RAZOR_CORNER_RAILS.length; lane += 1) {
+      const rail = RAZOR_CORNER_RAILS[lane];
+      const fromX = reversedSweep ? rail.endX : rail.startX;
+      const fromY = reversedSweep ? rail.endY : rail.startY;
+      const toX = reversedSweep ? rail.startX : rail.endX;
+      const toY = reversedSweep ? rail.startY : rail.endY;
+      const isWarning = warningLanes.has(lane) || (state.resinDrips.length === 0 && nextPair.includes(lane));
+      context.strokeStyle = isWarning
+        ? "rgba(255, 194, 91, 0.96)"
+        : "rgba(223, 166, 91, 0.34)";
+      context.shadowColor = isWarning ? "rgba(255, 171, 56, 0.72)" : "transparent";
+      context.shadowBlur = isWarning ? 12 : 0;
+      context.lineWidth = isWarning ? 3 : 2;
+      context.setLineDash([5, 6]);
+      context.beginPath();
+      context.moveTo(fromX, fromY);
+      context.lineTo(toX, toY);
+      context.stroke();
+      context.setLineDash([]);
+      const angle = Math.atan2(toY - fromY, toX - fromX);
+      context.fillStyle = isWarning ? "#ffcf76" : "rgba(223, 166, 91, 0.48)";
+      context.beginPath();
+      context.moveTo(toX, toY);
+      context.lineTo(toX - Math.cos(angle - 0.5) * 10, toY - Math.sin(angle - 0.5) * 10);
+      context.lineTo(toX - Math.cos(angle + 0.5) * 10, toY - Math.sin(angle + 0.5) * 10);
+      context.closePath();
+      context.fill();
+      const midX = (rail.startX + rail.endX) / 2;
+      const midY = (rail.startY + rail.endY) / 2;
+      context.strokeStyle = isWarning
+        ? "rgba(255, 145, 78, 0.72)"
+        : "rgba(255, 210, 128, 0.28)";
+      context.lineWidth = 1.5;
+      context.beginPath();
+      context.arc(midX, midY, 16, 0, Math.PI * 2);
+      context.stroke();
+    }
+    for (const drip of state.resinDrips) {
+      context.strokeStyle = "rgba(255, 195, 91, 0.42)";
+      context.lineWidth = drip.falling ? 4 : 2;
+      context.beginPath();
+      context.moveTo(drip.fromX, drip.fromY);
+      context.lineTo(drip.x, drip.y);
+      context.stroke();
+      context.fillStyle = drip.falling ? "#ff9f43" : "#d8953c";
+      context.shadowColor = "#ff9f43";
+      context.shadowBlur = drip.falling ? 18 : 10;
+      context.beginPath();
+      context.arc(drip.x, drip.y, drip.falling ? 10 : 7, 0, Math.PI * 2);
+      context.fill();
+    }
+    context.restore();
+    label(
+      `CORNER DRIPS · ${nextPair.map((l) => RAZOR_CORNER_RAILS[l].label).join("/")} NEXT · ${reversedSweep ? "REVERSE" : "FORWARD"} SWEEP`,
+      700,
+      192,
+      "#edc27c",
+      10,
+    );
+    return;
+  }
   if (phase.number === 24) {
     const warningDrip = state.resinDrips.find((drip) => !drip.falling);
     const warningLane = warningDrip ? warningDrip.lane : state.nextDripLane;
@@ -3955,7 +4199,7 @@ function drawWall() {
     context.restore();
     label("CAVERN BOUNDS", CAVERN_BOUNDS.left + 8, CAVERN_BOUNDS.top + 18, "#f2d49a", 10);
   }
-  if (phase.number === 21) {
+  if ([21, 26].includes(phase.number)) {
     context.save();
     context.setLineDash([6, 7]);
     context.strokeStyle = "rgba(115, 222, 207, 0.82)";
@@ -4029,6 +4273,9 @@ function drawWall() {
   if (phase.number === 22) {
     drawCorridorWalls(path, phase.wallTolerance, "rgba(255, 142, 84, 0.9)");
   }
+  if (phase.number === 26) {
+    drawCorridorWalls(path, phase.wallTolerance, "rgba(131, 218, 204, 0.85)");
+  }
   context.restore();
 
   for (const wallPath of wallPaths) {
@@ -4097,11 +4344,13 @@ function drawWall() {
                                                             ? `TWIN DRIFTS · ${Math.ceil(state.integrity / TWIN_DRIFT_DAMAGE)}/4 HULL PIPS · ${Math.min(state.twinDriftWavesCleared, 2)}/2 WAVES`
                                                           : phase.number === 24
                                                             ? `VISCOUS LOCK · ${Math.ceil(state.integrity / VISCOUS_DRIP_DAMAGE)}/4 HULL PIPS · ${state.viscousDripsPassed} DRIP${state.viscousDripsPassed === 1 ? "" : "S"} CLEARED`
+                                                          : phase.number === 26
+                                                            ? `RAZOR SCALE · ${Math.ceil(state.integrity / RAZOR_DRIP_DAMAGE)}/4 HULL PIPS · ${state.razorWavesCleared} WAVE${state.razorWavesCleared === 1 ? "" : "S"} CLEARED`
                     : phase.number === 8
                       ? "NARROW CORRIDOR · RELEASE AT EACH CORNER"
                       : `CHECKPOINTS ${state.checkpointIndex}/6 · TENSION ${Math.round(state.tension)}%`,
     672,
-    [21, 22, 23, 24].includes(phase.number) ? 514 : 496,
+    [21, 22, 23, 24, 26].includes(phase.number) ? 514 : 496,
     "#d8c28f",
     11,
   );
@@ -4341,6 +4590,8 @@ function drawLinkage() {
                     ? `PRESSURE CLAMP · FIXED ${currentScale().toFixed(1)}×`
                   : phase.number === 24
                     ? `VISCOUS TRACE · FIXED ${currentScale().toFixed(1)}×`
+                  : phase.number === 26
+                    ? `RAZOR SCALE · FIXED ${currentScale().toFixed(1)}×`
           : `2-NODE LINKAGE · ${currentScale().toFixed(1)}×`,
     446,
     286,
@@ -4413,7 +4664,7 @@ function drawActivationPips() {
 
 function drawConveyor() {
   const direction = state.beltReversed ? -1 : 1;
-  if ([3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24].includes(currentPhase().number)) {
+  if ([3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26].includes(currentPhase().number)) {
     drawActivationPips();
     drawBelt(680, 572, 210, direction, `BELT A · ${direction > 0 ? "→" : "←"}`);
     drawBelt(912, 572, 210, -direction, `BELT B · ${direction > 0 ? "←" : "→"}`);
@@ -4461,6 +4712,8 @@ function drawHud() {
                         ? "TWIN DRIFT HULL BREACH"
                       : phase.number === 24
                         ? "VISCOUS HULL BREACH"
+                      : phase.number === 26
+                        ? "RAZOR HULL BREACH"
           : "LINKAGE OVERLOAD"
       : state.won
         ? "TRACE COMPLETE"
@@ -4510,7 +4763,9 @@ function drawHud() {
                                                 ? "CLAMP THROUGH PRESSURIZED SAP"
                                                 : phase.number === 23
                                                   ? "TIME THE TWIN DRIFTS"
-                                                  : "RECOVER VISCOUS MOMENTUM",
+                                                  : phase.number === 24
+                                                    ? "RECOVER VISCOUS MOMENTUM"
+                                                    : "MICRO-ADJUST THE RAZOR SCALE",
     72,
     99,
   );
@@ -4544,6 +4799,8 @@ function drawHud() {
             ? `TWIN SWEEPS ${Math.min(state.twinDriftWavesCleared, 2)}/2 CLEARED · REVERSAL IN ${next}`
           : phase.number === 24
             ? `${state.effectorSlowUntil > performance.now() ? "DRAG ACTIVE" : "MOMENTUM READY"} · REVERSAL IN ${next}`
+          : phase.number === 26
+            ? `FIXED ${RAZOR_SCALE.toFixed(1)}× · WAVE ${state.razorWavesCleared} CLEARED · REVERSAL IN ${next}`
         : phase.number === 19
           ? `SEAL CHECKPOINT ${state.checkpointIndex}/5 · REVERSAL IN ${next}`
       : state.tutorialLocked
@@ -4566,7 +4823,7 @@ function drawHud() {
     context.roundRect(922, 154, 192 * (state.tension / 100), 8, 4);
     context.fill();
   }
-  if ([12, 14, 17, 20, 21, 22, 23, 24].includes(phase.number)) {
+  if ([12, 14, 17, 20, 21, 22, 23, 24, 26].includes(phase.number)) {
     const integrityColor = state.integrity <= 35 ? "#ff6258" : "#f3bd61";
     label(
       phase.number === 12
@@ -4581,6 +4838,8 @@ function drawHud() {
               ? `HULL ${state.integrity}% · ${Math.ceil(state.integrity / TWIN_DRIFT_DAMAGE)}/4 PIPS`
             : phase.number === 24
               ? `HULL ${state.integrity}% · ${Math.ceil(state.integrity / VISCOUS_DRIP_DAMAGE)}/4 PIPS`
+            : phase.number === 26
+              ? `HULL ${state.integrity}% · ${Math.ceil(state.integrity / RAZOR_DRIP_DAMAGE)}/4 PIPS`
           : `HULL INTEGRITY ${state.integrity}%`,
       922,
       145,
@@ -4652,6 +4911,8 @@ function drawHud() {
                                           ? "Two drops sweep opposite wall halves · trace between waves · paired belts flip every 3"
                                         : phase.number === 24
                                           ? "Drip contact slows the effector · third belt reversal restores momentum · protect hull integrity"
+                                        : phase.number === 26
+                                          ? "Extreme 4.0× micro-adjustments · moving drips pressure outer corners · paired belts flip every 3"
                                           : "Trace checkpoints in order · narrow projected corridor · slow-cure blocks last 9.5s",
     72,
     642,
@@ -4671,6 +4932,7 @@ function render() {
   updateFinaleDrips();
   updateTwinDriftDrips();
   updateViscousDrips();
+  updateRazorDrips();
   drawBackground();
   drawBlueprint();
   drawWall();
@@ -4729,7 +4991,7 @@ window.addEventListener("keydown", (event) => {
   }
 
   if (!state.tutorialLocked || state.won || state.lost) return;
-  const step = [4, 8].includes(currentPhase().number) ? 2 : 5;
+  const step = [4, 8, 26].includes(currentPhase().number) ? 2 : 5;
   const moves = {
     ArrowLeft: [-step, 0],
     ArrowRight: [step, 0],
