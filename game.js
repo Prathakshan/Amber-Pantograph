@@ -78,6 +78,11 @@ const SPLIT_CRUST_WARNING_MS = 1000;
 const SPLIT_CRUST_INTERVAL_MS = 6500;
 const SPLIT_CRUST_DRIP_SPEED = 65;
 const SPLIT_CRUST_LANE_X = 860;
+const SLOW_CURE_FIRST_DRIP_MS = 1800;
+const SLOW_CURE_WARNING_MS = 1100;
+const SLOW_CURE_INTERVAL_MS = 17000;
+const SLOW_CURE_DRIP_SPEED = 70;
+const SLOW_CURE_BLOCK_DURATION_MS = 9500;
 const CRUSTED_PERIMETER = [
   { edge: "upper", x: 820, y: 240 },
   { edge: "right", x: 920, y: 360 },
@@ -93,6 +98,13 @@ const AMBER_LATCH_SPLATTERS = [
 const SPLIT_CHECKPOINT_SPLATTERS = [
   { edge: "first path", x: SPLIT_CRUST_LANE_X, y: 435 },
   { edge: "second path", x: SPLIT_CRUST_LANE_X, y: 285 },
+];
+const SLOW_CURE_SPLATTERS = [
+  { edge: "checkpoint 1", x: 900, y: 450 },
+  { edge: "checkpoint 2", x: 870, y: 390 },
+  { edge: "checkpoint 3", x: 810, y: 420 },
+  { edge: "checkpoint 4", x: 780, y: 360 },
+  { edge: "checkpoint 5", x: 740, y: 390 },
 ];
 const BLUEPRINT_BOUNDS = { left: 255, right: 425, top: 285, bottom: 435 };
 const CAVERN_BOUNDS = { left: 670, right: 1120, top: 240, bottom: 495 };
@@ -367,6 +379,23 @@ const PHASES = [
     wallTolerance: 28,
     completionThreshold: 0.9,
   },
+  {
+    number: 19,
+    name: "Slow Cure",
+    inputPath: [
+      { x: 300, y: 330 },
+      { x: 330, y: 315 },
+      { x: 345, y: 345 },
+      { x: 375, y: 330 },
+      { x: 390, y: 360 },
+      { x: 410, y: 345 },
+      { x: 400, y: 390 },
+    ],
+    inputTolerance: 10,
+    wallTolerance: 12,
+    checkpointRadius: 9,
+    completionThreshold: 0.9,
+  },
 ];
 
 const state = {
@@ -594,6 +623,15 @@ function phaseComplete() {
       )
     );
   }
+  if (phase.number === 19) {
+    return (
+      state.activations >= 3 &&
+      state.checkpointIndex === phase.inputPath.length - 2 &&
+      state.resinBlocksCreated > 0 &&
+      state.resinBlocks.length === 0 &&
+      state.coverage.every((segment) => segmentProgress(segment) >= phase.completionThreshold)
+    );
+  }
   if (phase.number === 13) {
     return (
       state.activations >= 3 &&
@@ -661,6 +699,12 @@ function samplePointer() {
     }
     return;
   }
+  if (phase.number === 19 && nearest.distance * currentScale() > phase.wallTolerance) {
+    state.previousSample = null;
+    state.traceBreak = true;
+    setStatus("Stylus angle left the narrow wall corridor. Feather back onto the highlighted checkpoint line.");
+    return;
+  }
 
   if (phase.number === 9 && state.overshooting) {
     state.overshooting = false;
@@ -685,22 +729,39 @@ function samplePointer() {
     return;
   }
 
-  if ([4, 9, 15].includes(phase.number)) {
+  const output = project(state.pointer);
+  if (
+    phase.number === 19 &&
+    state.resinBlocks.some(
+      (block) => Math.hypot(output.x - block.x, output.y - block.y) <= block.radius,
+    )
+  ) {
+    state.previousSample = null;
+    state.traceBreak = true;
+    setStatus("Slow-cure resin blocks this checkpoint. Trace open segments and wait for the crust to clear.");
+    return;
+  }
+
+  if ([4, 9, 15, 19].includes(phase.number)) {
     const path = currentInputPath();
     const checkpointCount = phase.inputPath.length - 2;
     const checkpoint = state.checkpointIndex < checkpointCount
       ? path[state.checkpointIndex + 1]
       : null;
     if (
-      [4, 9].includes(phase.number) &&
+      [4, 9, 19].includes(phase.number) &&
       checkpoint &&
       Math.hypot(state.pointer.x - checkpoint.x, state.pointer.y - checkpoint.y) <= phase.checkpointRadius
     ) {
       state.checkpointIndex += 1;
       setStatus(
         state.checkpointIndex === checkpointCount
-          ? "All checkpoints matched. The final wall stroke is unlocked."
-          : `Checkpoint ${state.checkpointIndex} matched. Feather toward checkpoint ${state.checkpointIndex + 1}.`,
+          ? phase.number === 19
+            ? "All seal checkpoints matched. The cavern seal is ready to break."
+            : "All checkpoints matched. The final wall stroke is unlocked."
+          : phase.number === 19
+            ? `Seal checkpoint ${state.checkpointIndex}/${checkpointCount} matched. Plan the next activation before the reversal chime.`
+            : `Checkpoint ${state.checkpointIndex} matched. Feather toward checkpoint ${state.checkpointIndex + 1}.`,
       );
     }
     if (nearest.segment > state.checkpointIndex) {
@@ -711,7 +772,6 @@ function samplePointer() {
     }
   }
 
-  const output = project(state.pointer);
   if (
     [13, 16, 18].includes(phase.number) &&
     state.resinBlocks.some(
@@ -842,6 +902,8 @@ function beginActivation() {
             ? "Both belts reversed. Finish Path 1; the next third activation will feed Path 2."
             : "Both belts reversed. Continue tracing Path 2 around the single drip lane.",
       );
+    } else if (currentPhase().number === 19) {
+      setStatus(`Activation ${state.activations}: both flanking belts reversed. Checkpoint ${state.checkpointIndex}/5 remains in order.`);
     } else if ([3, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16].includes(currentPhase().number)) {
       setStatus(`Activation ${state.activations}: both adjacent belts reversed. All three pips lit.`);
     } else {
@@ -868,6 +930,8 @@ function beginActivation() {
               ? `Pantograph activated (${state.activations}). Node locks also count toward the reversal beat.`
             : currentPhase().number === 18
               ? `Activation ${state.activations}. Trace Path ${state.splitPathIndex + 1}; plan the third activation to feed Path 2.`
+            : currentPhase().number === 19
+              ? `Activation ${state.activations}. Checkpoint ${state.checkpointIndex}/5; plan the next step before the 3-pip chime.`
             : currentPhase().number === 8
               ? `Short burst ${state.activations}. Trace one corridor segment, then release at the corner.`
               : `Pantograph activated (${state.activations}). Trace the miniature line.`,
@@ -995,35 +1059,47 @@ function updateResinDrips() {
 
 function updateCrustedBlocks() {
   const phase = currentPhase();
-  if (![13, 16, 18].includes(phase.number) || !state.tutorialLocked || state.won || state.lost) return;
+  if (![13, 16, 18, 19].includes(phase.number) || !state.tutorialLocked || state.won || state.lost) return;
 
   const amberLatch = phase.number === 16;
   const splitCheckpoints = phase.number === 18;
+  const slowCure = phase.number === 19;
   const splatterSites = amberLatch
     ? AMBER_LATCH_SPLATTERS
     : splitCheckpoints
       ? SPLIT_CHECKPOINT_SPLATTERS
-      : CRUSTED_PERIMETER;
+      : slowCure
+        ? SLOW_CURE_SPLATTERS
+        : CRUSTED_PERIMETER;
   const firstDelay = amberLatch
     ? LATCH_SPLATTER_FIRST_DELAY_MS
     : splitCheckpoints
       ? SPLIT_CRUST_FIRST_DRIP_MS
-      : CRUSTED_FIRST_DRIP_MS;
+      : slowCure
+        ? SLOW_CURE_FIRST_DRIP_MS
+        : CRUSTED_FIRST_DRIP_MS;
   const warningDuration = amberLatch
     ? LATCH_SPLATTER_WARNING_MS
     : splitCheckpoints
       ? SPLIT_CRUST_WARNING_MS
-      : CRUSTED_DRIP_WARNING_MS;
+      : slowCure
+        ? SLOW_CURE_WARNING_MS
+        : CRUSTED_DRIP_WARNING_MS;
   const interval = amberLatch
     ? LATCH_SPLATTER_INTERVAL_MS
     : splitCheckpoints
       ? SPLIT_CRUST_INTERVAL_MS
-      : CRUSTED_DRIP_INTERVAL_MS;
+      : slowCure
+        ? SLOW_CURE_INTERVAL_MS
+        : CRUSTED_DRIP_INTERVAL_MS;
   const dripSpeed = amberLatch
     ? LATCH_SPLATTER_SPEED
     : splitCheckpoints
       ? SPLIT_CRUST_DRIP_SPEED
-      : CRUSTED_DRIP_SPEED;
+      : slowCure
+        ? SLOW_CURE_DRIP_SPEED
+        : CRUSTED_DRIP_SPEED;
+  const blockDuration = slowCure ? SLOW_CURE_BLOCK_DURATION_MS : CRUSTED_BLOCK_DURATION_MS;
   const now = performance.now();
   if (!state.nextDripAt) state.nextDripAt = now + firstDelay;
   if (now >= state.nextDripAt) {
@@ -1044,6 +1120,8 @@ function updateCrustedBlocks() {
         ? `The ${target.edge} crack is glowing. Avoid this wall splatter until it thaws.`
         : splitCheckpoints
           ? `The single drip lane is warning over ${target.edge}. This segment will crust briefly.`
+          : slowCure
+            ? `Slow-cure crack ${lane + 1} glows at ${target.edge}. Plan your next checkpoint activation.`
           : `The crack above the ${target.edge} sill is glowing. A drip is coming next.`,
     );
   }
@@ -1062,7 +1140,7 @@ function updateCrustedBlocks() {
         x: drip.x,
         y: drip.targetY,
         radius: CRUSTED_BLOCK_RADIUS,
-        thawsAt: now + CRUSTED_BLOCK_DURATION_MS,
+        thawsAt: now + blockDuration,
       });
       state.resinBlocksCreated += 1;
       state.previousSample = null;
@@ -1072,6 +1150,8 @@ function updateCrustedBlocks() {
           ? "Resin splattered and hardened on the hourglass. Trace around it until it thaws."
           : splitCheckpoints
             ? `Resin hardened on ${hardenedSite.edge}. Finish the open segments and wait for this block to thaw.`
+            : slowCure
+              ? `Slow-cure resin sealed ${hardenedSite.edge} for ${Math.ceil(blockDuration / 1000)} seconds.`
             : "A drip hardened on the sill. Route around the amber block until it thaws.",
       );
     } else {
@@ -1087,6 +1167,8 @@ function updateCrustedBlocks() {
         ? "The wall splatter thawed. That hourglass stroke is clear again."
         : splitCheckpoints
           ? "The hardened split-path segment cleared. Re-enter that trace when ready."
+          : slowCure
+            ? "Slow-cure crust released the checkpoint. The seal trace can continue."
           : "An amber block thawed. That perimeter edge is clear again.",
     );
   }
@@ -1491,12 +1573,18 @@ function finishPhase() {
       "You steered small blueprint nudges across the wide wall at 3× scale, kept falling resin off the active trace, and reversed both flanking belts on the three-activation beat.";
     dialogInstructions.innerHTML =
       "<li>Continue to Split Checkpoints and align the third activation to feed the second path.</li><li>Replay Phase 17 to practice the high-scale drip timing.</li>";
-  } else {
+  } else if (phase.number === 18) {
     dialogTitle.textContent = "Split checkpoints cleared";
     dialogCopy.textContent =
       "You traced both parallel blueprints in order, used the third-activation reversal to feed Path 2, and returned to hardened segments only after the resin cleared.";
     dialogInstructions.innerHTML =
-      "<li>All eighteen calibration phases are complete.</li><li>Replay Phase 18 to practice the split-path timing.</li>";
+      "<li>Continue to Slow Cure and break the cavern seal through five ordered checkpoints.</li><li>Replay Phase 18 to practice the split-path timing.</li>";
+  } else {
+    dialogTitle.textContent = "Cavern seal broken";
+    dialogCopy.textContent =
+      "You cleared every seal checkpoint, kept the projected stylus inside its narrow angle corridor, and planned around the long-lived resin and three-pip belt reversals.";
+    dialogInstructions.innerHTML =
+      "<li>All nineteen calibration phases are complete.</li><li>Replay Phase 19 to practice the slow-cure seal trace.</li>";
   }
   dialogAction.textContent = phase.number < PHASES.length
     ? `Continue to Phase ${phase.number + 1}`
@@ -1651,6 +1739,11 @@ function showTutorial() {
       "Trace the two parallel blueprints in order. A single drip lane can harden either path, so clear resin before returning to blocked segments; the third activation feeds the second path.";
     dialogInstructions.innerHTML =
       "<li>Finish Path 1 before the third-activation belt reversal; that reversal moves the stylus to Path 2.</li><li>Follow the one glowing drip lane and route around any temporary hardened blocks until they thaw.</li><li>Complete both paths in order; paired belts flip every third activation.</li>";
+  } else if (phase.number === 19) {
+    dialogCopy.textContent =
+      "Trace the sharp-turn seal through five ordered checkpoints. Slow-cure resin blocks wall segments for longer, and the narrow projected corridor rewards precise stylus angles.";
+    dialogInstructions.innerHTML =
+      "<li>Trace each checkpoint in order; blocked checkpoints do not count until their crust thaws.</li><li>Plan several short activations ahead and watch the three pips before both flanking belts reverse.</li><li>Keep the projected stylus inside the narrow wall corridor and clear every segment to break the cavern seal.</li>";
   } else if (phase.number === 8) {
     dialogCopy.textContent =
       "Follow the tight projected corridor one short activation burst at a time. Release at every corner before starting the next segment.";
@@ -1772,6 +1865,7 @@ function lockTutorial() {
   if (phase.number === 16) state.nextDripAt = performance.now() + LATCH_SPLATTER_FIRST_DELAY_MS;
   if (phase.number === 17) state.nextDripAt = performance.now() + PENDULUM_FIRST_DRIP_MS;
   if (phase.number === 18) state.nextDripAt = performance.now() + SPLIT_CRUST_FIRST_DRIP_MS;
+  if (phase.number === 19) state.nextDripAt = performance.now() + SLOW_CURE_FIRST_DRIP_MS;
   setStatus(
     phase.number === 1
       ? "Tutorial locked. Trace the straight blueprint line onto the wall."
@@ -1807,7 +1901,9 @@ function lockTutorial() {
                                     ? "Latch the node to pause safely and count an activation toward reversal."
                                     : phase.number === 17
                                       ? `High-scale ratio ${PENDULUM_SCALE.toFixed(1)}×. Pause your active trace through warned drips; both flanking belts reverse every third activation.`
-                                      : "Trace both paths in order; activation three feeds Path 2 and hardened blocks thaw on the wall.",
+                                        : phase.number === 18
+                                          ? "Trace both paths in order; activation three feeds Path 2 and hardened blocks thaw on the wall."
+                                          : "Trace all five checkpoints through the narrow corridor; plan around long-lived crusts and the third-activation reversal.",
   );
 }
 
@@ -2042,7 +2138,7 @@ function drawBlueprint() {
         context.fill();
       });
     });
-  } else if ([4, 9].includes(phase.number)) {
+  } else if ([4, 9, 19].includes(phase.number)) {
     path.slice(1, -1).forEach((point, index) => {
       const matched = index < state.checkpointIndex;
       context.fillStyle = matched ? "#f3bd61" : "#172522";
@@ -2101,6 +2197,14 @@ function drawBlueprint() {
       "#edc27c",
       9,
     );
+  } else if (phase.number === 19) {
+    label(
+      `SEAL CHECKPOINT ${state.checkpointIndex}/5 · PLAN BEFORE THE CHIME`,
+      75,
+      462,
+      "#edc27c",
+      9,
+    );
   }
   label(
     phase.number === 1
@@ -2137,7 +2241,9 @@ function drawBlueprint() {
                           ? `SPLIT PATH ${state.splitPathIndex + 1}/2 · TRACE THE ACTIVE LINE`
                   : phase.number === 8
                     ? "SHORT BURSTS · STOP AT EACH CORNER"
-                    : `CHECKPOINTS ${state.checkpointIndex}/6 · RECOVER WALL OVERSHOOTS`,
+                    : phase.number === 19
+                      ? `SEAL CHECKPOINT ${state.checkpointIndex}/5 · NARROW STYLUS CORRIDOR`
+                      : `CHECKPOINTS ${state.checkpointIndex}/6 · RECOVER WALL OVERSHOOTS`,
     74,
     496,
     "#88b9c0",
@@ -2147,6 +2253,52 @@ function drawBlueprint() {
 
 function drawResinTelegraphs() {
   const phase = currentPhase();
+  if (phase.number === 19) {
+    const warningLanes = new Set(
+      state.resinDrips.filter((drip) => !drip.falling).map((drip) => drip.lane),
+    );
+    context.save();
+    for (let lane = 0; lane < SLOW_CURE_SPLATTERS.length; lane += 1) {
+      const target = SLOW_CURE_SPLATTERS[lane];
+      const isWarning = warningLanes.has(lane) || (state.resinDrips.length === 0 && lane === state.nextDripLane);
+      const glow = context.createLinearGradient(target.x, 184, target.x, target.y);
+      glow.addColorStop(0, isWarning ? "rgba(255, 180, 70, 0.2)" : "rgba(255, 180, 70, 0.025)");
+      glow.addColorStop(1, isWarning ? "rgba(255, 180, 70, 0.08)" : "rgba(255, 180, 70, 0.02)");
+      context.fillStyle = glow;
+      context.fillRect(target.x - 13, 184, 26, target.y - 184);
+      context.strokeStyle = isWarning
+        ? "rgba(255, 194, 91, 0.95)"
+        : "rgba(223, 166, 91, 0.48)";
+      context.shadowColor = isWarning ? "rgba(255, 171, 56, 0.7)" : "transparent";
+      context.shadowBlur = isWarning ? 12 : 0;
+      context.lineWidth = 2;
+      context.beginPath();
+      context.moveTo(target.x - 13, 133);
+      context.lineTo(target.x - 6, 141);
+      context.lineTo(target.x - 10, 149);
+      context.lineTo(target.x + 2, 156);
+      context.lineTo(target.x - 1, 164);
+      context.lineTo(target.x + 12, 174);
+      context.stroke();
+    }
+    for (const drip of state.resinDrips) {
+      context.strokeStyle = "rgba(255, 195, 91, 0.46)";
+      context.lineWidth = drip.falling ? 6 : 2;
+      context.beginPath();
+      context.moveTo(drip.x, 190);
+      context.lineTo(drip.x, drip.y - 8);
+      context.stroke();
+      context.fillStyle = "#ffc65c";
+      context.shadowColor = "#ffae3d";
+      context.shadowBlur = drip.falling ? 18 : 10;
+      context.beginPath();
+      context.ellipse(drip.x, drip.y, drip.falling ? 8 : 5, drip.falling ? 13 : 7, 0, 0, Math.PI * 2);
+      context.fill();
+    }
+    context.restore();
+    label("SLOW CURE · BLOCKED CHECKPOINTS THAW AFTER 9.5s", 700, 192, "#edc27c", 10);
+    return;
+  }
   if (phase.number === 18) {
     const warningDrip = state.resinDrips.find((drip) => !drip.falling);
     const laneActive = warningDrip || state.resinDrips.some((drip) => drip.falling);
@@ -2743,11 +2895,14 @@ function drawWall() {
       state.overshooting ? "rgba(255, 82, 74, 0.98)" : "rgba(255, 190, 109, 0.78)",
     );
   }
+  if (phase.number === 19) {
+    drawCorridorWalls(path, phase.wallTolerance, "rgba(255, 190, 109, 0.84)");
+  }
   context.restore();
 
   for (const wallPath of wallPaths) {
     wallPath.forEach((point, index) => {
-      if ([9, 15].includes(phase.number) && index > 0 && index < wallPath.length - 1) {
+      if ([9, 15, 19].includes(phase.number) && index > 0 && index < wallPath.length - 1) {
         const matched = index <= state.checkpointIndex;
         context.fillStyle = matched ? "#f3bd61" : "#172522";
         context.strokeStyle = matched ? "#ffe0a0" : "#a9c9bd";
@@ -2799,6 +2954,8 @@ function drawWall() {
                                         ? `PENDULUM REACH · HULL INTEGRITY ${state.integrity}% · ${currentScale().toFixed(1)}×`
                                         : phase.number === 18
                                           ? `SPLIT PATH ${state.splitPathIndex + 1}/2 · SINGLE DRIP LANE · WAIT FOR CRUST TO CLEAR`
+                                          : phase.number === 19
+                                            ? `SLOW CURE · SEAL CHECKPOINT ${state.checkpointIndex}/5 · NARROW SAFE CORRIDOR`
                     : phase.number === 8
                       ? "NARROW CORRIDOR · RELEASE AT EACH CORNER"
                       : `CHECKPOINTS ${state.checkpointIndex}/6 · TENSION ${Math.round(state.tension)}%`,
@@ -2858,7 +3015,7 @@ function drawWall() {
       8,
     );
   }
-  if ([13, 16, 18].includes(phase.number)) {
+  if ([13, 16, 18, 19].includes(phase.number)) {
     const now = performance.now();
     for (const block of state.resinBlocks) {
       const secondsLeft = Math.ceil(Math.max(0, block.thawsAt - now) / 1000);
@@ -3017,6 +3174,8 @@ function drawLinkage() {
             ? `HIGH-SCALE LINKAGE · ${currentScale().toFixed(1)}×`
               : phase.number === 18
                 ? `SPLIT PATH ${state.splitPathIndex + 1}/2 · ${currentScale().toFixed(1)}×`
+                : phase.number === 19
+                  ? `SEAL LINKAGE · ${currentScale().toFixed(1)}×`
           : `2-NODE LINKAGE · ${currentScale().toFixed(1)}×`,
     446,
     286,
@@ -3089,7 +3248,7 @@ function drawActivationPips() {
 
 function drawConveyor() {
   const direction = state.beltReversed ? -1 : 1;
-  if ([3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18].includes(currentPhase().number)) {
+  if ([3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19].includes(currentPhase().number)) {
     drawActivationPips();
     drawBelt(680, 572, 210, direction, `BELT A · ${direction > 0 ? "→" : "←"}`);
     drawBelt(912, 572, 210, -direction, `BELT B · ${direction > 0 ? "←" : "→"}`);
@@ -3164,7 +3323,9 @@ function drawHud() {
                                       ? "LATCH NODE · COUNT ACTIVATIONS · DODGE SPLATTERS"
                                       : phase.number === 17
                                         ? "PENDULUM REACH · DODGE DRIPS"
-                                        : `TRACE PATH ${state.splitPathIndex + 1} OF 2`,
+                                        : phase.number === 18
+                                          ? `TRACE PATH ${state.splitPathIndex + 1} OF 2`
+                                          : "BREAK THE CAVERN SEAL",
     72,
     99,
   );
@@ -3188,6 +3349,8 @@ function drawHud() {
         ? `FIXED HIGH-SCALE RATIO ${currentScale().toFixed(1)}× · BELT FLIP IN ${next}`
       : phase.number === 18
         ? `PATH ${state.splitPathIndex + 1}/2 · BELT FLIP IN ${next}`
+        : phase.number === 19
+          ? `SEAL CHECKPOINT ${state.checkpointIndex}/5 · REVERSAL IN ${next}`
       : state.tutorialLocked
         ? `ACTIVATIONS ${state.activations} · BELT FLIP IN ${next}`
         : "BELT FLIPS EVERY 3 ACTIVATIONS",
@@ -3270,7 +3433,9 @@ function drawHud() {
                                       ? "Node lock counts as an activation · avoid hardened wall splatters"
                                       : phase.number === 17
                                         ? "Use small nudges at 3× · release during warned drips · flanking belts flip every 3"
-                                        : `Trace Path ${state.splitPathIndex + 1}/2 · third activation feeds Path 2 · wait for crusts to thaw`,
+                                        : phase.number === 18
+                                          ? `Trace Path ${state.splitPathIndex + 1}/2 · third activation feeds Path 2 · wait for crusts to thaw`
+                                          : "Trace checkpoints in order · narrow projected corridor · slow-cure blocks last 9.5s",
     72,
     642,
   );
