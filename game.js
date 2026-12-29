@@ -112,6 +112,15 @@ const TWIN_DRIFT_LANES = [
   { startX: 740, direction: 1 },
   { startX: 1050, direction: -1 },
 ];
+const VISCOUS_SCALE = 2.2;
+const VISCOUS_FIRST_DRIP_MS = 1400;
+const VISCOUS_DRIP_WARNING_MS = 900;
+const VISCOUS_DRIP_INTERVAL_MS = 4000;
+const VISCOUS_DRIP_SPEED = 110;
+const VISCOUS_DRIP_DAMAGE = 25;
+const VISCOUS_SLOW_DURATION_MS = 2200;
+const VISCOUS_SLOWED_SPEED = 70;
+const VISCOUS_DRIP_LANES = [740, 850, 960];
 const PRESSURE_SCALE = 2.5;
 const PRESSURE_FIRST_DRIP_MS = 1350;
 const PRESSURE_DRIP_WARNING_MS = 650;
@@ -524,6 +533,25 @@ const PHASES = [
     wallTolerance: 24,
     completionThreshold: 0.9,
   },
+  {
+    number: 24,
+    name: "Viscous Lock",
+    inputPath: [
+      { x: 340, y: 360 },
+      { x: 300, y: 330 },
+      { x: 275, y: 360 },
+      { x: 300, y: 390 },
+      { x: 340, y: 410 },
+      { x: 380, y: 390 },
+      { x: 405, y: 360 },
+      { x: 380, y: 330 },
+      { x: 340, y: 310 },
+      { x: 340, y: 360 },
+    ],
+    inputTolerance: 10,
+    wallTolerance: 22,
+    completionThreshold: 0.9,
+  },
 ];
 
 const state = {
@@ -560,6 +588,9 @@ const state = {
   finaleCycle: 1,
   twinDriftWaves: 0,
   twinDriftWavesCleared: 0,
+  effectorSlowUntil: 0,
+  lastEffectorMoveAt: 0,
+  viscousDripsPassed: 0,
   integrity: 100,
   nodeLatched: false,
   nodeLocks: 0,
@@ -595,6 +626,7 @@ function currentInputPath() {
 function currentScale() {
   if (currentPhase().number === 17) return PENDULUM_SCALE;
   if (currentPhase().number === 22) return PRESSURE_SCALE;
+  if (currentPhase().number === 24) return VISCOUS_SCALE;
   return [3, 7, 10].includes(currentPhase().number)
     ? SCALE_MULTIPLIERS[state.scaleIndex]
     : SCALE;
@@ -669,7 +701,7 @@ function nearestPathSegment(point) {
       phase.nodeSequence[nearest.segment] !== state.activeNode;
     const previousSegment = state.previousSample ? state.previousSample.segment : null;
     const tiedTracePrefersCandidate =
-      [7, 10, 23].includes(phase.number) &&
+      [7, 10, 23, 24].includes(phase.number) &&
       nearest &&
       Math.abs(distance - nearest.distance) < 0.001 &&
       previousSegment !== null &&
@@ -734,6 +766,15 @@ function phaseComplete() {
       state.activations >= 3 &&
       state.integrity > 0 &&
       progress() >= phase.completionThreshold
+    );
+  }
+  if (phase.number === 24) {
+    return (
+      state.activations >= 3 &&
+      state.integrity > 0 &&
+      state.viscousDripsPassed > 0 &&
+      state.resinDrips.length === 0 &&
+      state.coverage.every((segment) => segmentProgress(segment) >= phase.completionThreshold)
     );
   }
   if (phase.number === 16) {
@@ -1096,6 +1137,10 @@ function beginActivation() {
       setStatus(`Activation ${state.activations}: both adjacent conveyors whip into reverse. Release the clamp at the next corner.`);
     } else if (currentPhase().number === 23) {
       setStatus(`Activation ${state.activations}: both conveyors reversed. Trace during the clear beat between opposing drifts.`);
+    } else if (currentPhase().number === 24) {
+      state.effectorSlowUntil = 0;
+      state.lastEffectorMoveAt = 0;
+      setStatus(`Activation ${state.activations}: both belts reversed and effector momentum restored.`);
     } else if ([3, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 21, 22].includes(currentPhase().number)) {
       setStatus(`Activation ${state.activations}: both adjacent belts reversed. All three pips lit.`);
     } else {
@@ -1132,6 +1177,8 @@ function beginActivation() {
               ? `Clamp engaged (${state.activations}). Trace a short segment, then release before the next fast drip.`
             : currentPhase().number === 23
               ? `Activation ${state.activations}. Track both drifts and reserve the clear beat for your next trace.`
+            : currentPhase().number === 24
+              ? `Activation ${state.activations}. Trace through the hardening drips; the third reversal restores momentum.`
             : currentPhase().number === 8
               ? `Short burst ${state.activations}. Trace one corridor segment, then release at the corner.`
               : `Pantograph activated (${state.activations}). Trace the miniature line.`,
@@ -1707,6 +1754,70 @@ function updateTwinDriftDrips() {
   if (phaseComplete()) finishPhase();
 }
 
+function updateViscousDrips() {
+  if (currentPhase().number !== 24 || !state.tutorialLocked || state.won || state.lost) return;
+
+  const now = performance.now();
+  if (!state.nextDripAt) state.nextDripAt = now + VISCOUS_FIRST_DRIP_MS;
+  if (now >= state.nextDripAt) {
+    const lane = state.nextDripLane;
+    state.resinDrips.push({
+      lane,
+      x: VISCOUS_DRIP_LANES[lane],
+      y: 205,
+      startedAt: now,
+      falling: false,
+      hitStylus: false,
+    });
+    state.nextDripLane = (lane + 1) % VISCOUS_DRIP_LANES.length;
+    state.nextDripAt = now + VISCOUS_DRIP_INTERVAL_MS;
+    setStatus(`Hardening drip ${lane + 1}/3 is telegraphed. Release before it crosses the projected tip.`);
+  }
+
+  if (state.effectorSlowUntil && now >= state.effectorSlowUntil) {
+    state.effectorSlowUntil = 0;
+    state.lastEffectorMoveAt = now;
+    setStatus("Viscous drag released. Effector speed restored.");
+  }
+
+  const activeDrops = [];
+  const stylus = state.active ? project(state.pointer) : null;
+  for (const drip of state.resinDrips) {
+    const elapsed = now - drip.startedAt;
+    drip.falling = elapsed >= VISCOUS_DRIP_WARNING_MS;
+    drip.y = drip.falling
+      ? 205 + ((elapsed - VISCOUS_DRIP_WARNING_MS) / 1000) * VISCOUS_DRIP_SPEED
+      : 205;
+    if (drip.y > 520) {
+      state.viscousDripsPassed += 1;
+      continue;
+    }
+    activeDrops.push(drip);
+
+    if (
+      state.active &&
+      drip.falling &&
+      !drip.hitStylus &&
+      Math.hypot(stylus.x - drip.x, stylus.y - drip.y) <= RESIN_DRIP_RADIUS + 8
+    ) {
+      drip.hitStylus = true;
+      state.integrity = clamp(state.integrity - VISCOUS_DRIP_DAMAGE, 0, 100);
+      if (state.integrity === 0) {
+        losePhase();
+        return;
+      }
+      state.effectorSlowUntil = now + VISCOUS_SLOW_DURATION_MS;
+      state.lastEffectorMoveAt = now;
+      const remainingPips = Math.ceil(state.integrity / VISCOUS_DRIP_DAMAGE);
+      setStatus(
+        `Hardening resin hit: movement slowed for ${Math.ceil(VISCOUS_SLOW_DURATION_MS / 1000)}s. ${remainingPips} hull pip${remainingPips === 1 ? "" : "s"} left; activation three restores momentum.`,
+      );
+    }
+  }
+  state.resinDrips = activeDrops;
+  if (phaseComplete()) finishPhase();
+}
+
 function updateCounterCurrentDrips() {
   if (currentPhase().number !== 15 || !state.tutorialLocked || state.won || state.lost) return;
 
@@ -1853,6 +1964,15 @@ function losePhase() {
       "<li>Retry Phase 23 with four hull pips.</li><li>Two drops sweep opposite wall halves; pause the trace while either crosses the stylus.</li><li>Use the gap between waves to finish the multi-arm blueprint.</li>";
     dialogAction.textContent = "Retry Phase 23";
     setStatus("Twin drifts depleted the hull. Phase 23 failed.");
+  } else if (currentPhase().number === 24) {
+    dialogEyebrow.textContent = "HULL INTEGRITY LOST";
+    dialogTitle.textContent = "Viscous resin locked the linkage";
+    dialogCopy.textContent =
+      "Repeated hardening drips emptied the hull. Avoid the projected tip while the drops fall, and use each third-activation reversal to restore effector momentum.";
+    dialogInstructions.innerHTML =
+      "<li>Retry Phase 24 with four hull pips and a fresh 2.2× trace.</li><li>A falling hardening drip hit the active stylus; release during its warning and crossing.</li><li>Use every third-activation reversal to clear viscous drag and recover movement speed.</li>";
+    dialogAction.textContent = "Retry Phase 24";
+    setStatus("Hardening drips depleted the hull. Phase 24 failed.");
   } else {
     dialogEyebrow.textContent = "LINKAGE OVERLOAD";
     dialogTitle.textContent = "Tension maxed out";
@@ -2081,6 +2201,12 @@ function finishPhase() {
       `You traced every arm, timed your activations between two opposing wall sweeps, and survived with ${Math.ceil(state.integrity / TWIN_DRIFT_DAMAGE)} hull pip${Math.ceil(state.integrity / TWIN_DRIFT_DAMAGE) === 1 ? "" : "s"} remaining.`;
     dialogInstructions.innerHTML =
       "<li>All twenty-three calibration phases are complete.</li><li>Replay Phase 23 to practice the twin-drift timing.</li>";
+  } else if (phase.number === 24) {
+    dialogTitle.textContent = "Viscous lock released";
+    dialogCopy.textContent =
+      `You completed the scaled wall trace at ${VISCOUS_SCALE.toFixed(1)}×, kept the hull intact, and recovered effector momentum through the third-activation conveyor reversals.`;
+    dialogInstructions.innerHTML =
+      "<li>All twenty-four calibration phases are complete.</li><li>Replay Phase 24 to practice the hardening-drip timing.</li>";
   }
   dialogAction.textContent = phase.number < PHASES.length
     ? `Continue to Phase ${phase.number + 1}`
@@ -2108,6 +2234,9 @@ function showTutorial() {
   state.finaleCycle = 1;
   state.twinDriftWaves = 0;
   state.twinDriftWavesCleared = 0;
+  state.effectorSlowUntil = 0;
+  state.lastEffectorMoveAt = 0;
+  state.viscousDripsPassed = 0;
   state.integrity = 100;
   state.nodeLatched = false;
   state.nodeLocks = 0;
@@ -2265,6 +2394,11 @@ function showTutorial() {
       "Trace the multi-arm blueprint while two resin drops sweep opposite halves of the cavern wall. The arrows telegraph each wave, leaving a short clear beat between sweeps.";
     dialogInstructions.innerHTML =
       "<li>Follow the opposing arrows and release the active stylus before either drop crosses its projected position.</li><li>Trace during the clear beat between the two required waves; each impact removes one hull pip.</li><li>Complete every arm with at least one pip remaining. Both conveyors reverse strictly on every third activation.</li>";
+  } else if (phase.number === 24) {
+    dialogCopy.textContent =
+      `Trace the scaled wall pattern at a fixed ${VISCOUS_SCALE.toFixed(1)}× ratio while hardening resin falls through the cavern. Contact slows effector movement and drains hull integrity.`;
+    dialogInstructions.innerHTML =
+      "<li>Follow each glowing crack; release activation before its drip crosses the projected stylus.</li><li>A hit costs one hull pip and limits effector movement for 2.2 seconds.</li><li>Every third activation reverses both conveyors and restores momentum. Finish every segment with hull integrity remaining.</li>";
   } else if (phase.number === 8) {
     dialogCopy.textContent =
       "Follow the tight projected corridor one short activation burst at a time. Release at every corner before starting the next segment.";
@@ -2391,6 +2525,7 @@ function lockTutorial() {
   if (phase.number === 21) state.nextDripAt = performance.now() + FINALE_FIRST_DRIP_MS;
   if (phase.number === 22) state.nextDripAt = performance.now() + PRESSURE_FIRST_DRIP_MS;
   if (phase.number === 23) state.nextDripAt = performance.now() + TWIN_DRIFT_FIRST_WAVE_MS;
+  if (phase.number === 24) state.nextDripAt = performance.now() + VISCOUS_FIRST_DRIP_MS;
   setStatus(
     phase.number === 1
       ? "Tutorial locked. Trace the straight blueprint line onto the wall."
@@ -2436,6 +2571,8 @@ function lockTutorial() {
                                           ? "Fixed 2.5× ratio · brief clamps · fast resin clusters thaw in 4.5s · belt flip every 3"
                                         : phase.number === 23
                                           ? "Twin drifts locked: trace between opposing sweeps · paired belts reverse every 3"
+                                        : phase.number === 24
+                                          ? `Viscous Lock · ${VISCOUS_SCALE.toFixed(1)}× · third reversal restores momentum`
                                           : "Trace all five checkpoints through the narrow corridor; plan around long-lived crusts and the third-activation reversal.",
   );
 }
@@ -2463,6 +2600,23 @@ function movePointer(point) {
   };
   const previousArmClamped = state.armClamped;
   const phase = currentPhase();
+  if (phase.number === 24) {
+    const now = performance.now();
+    if (state.effectorSlowUntil > now) {
+      const elapsed = state.lastEffectorMoveAt
+        ? clamp((now - state.lastEffectorMoveAt) / 1000, 0, 0.05)
+        : 1 / 60;
+      const dx = bounded.x - state.pointer.x;
+      const dy = bounded.y - state.pointer.y;
+      const distance = Math.hypot(dx, dy);
+      const maximumDistance = VISCOUS_SLOWED_SPEED * elapsed;
+      if (distance > maximumDistance && distance > 0) {
+        bounded.x = state.pointer.x + (dx / distance) * maximumDistance;
+        bounded.y = state.pointer.y + (dy / distance) * maximumDistance;
+      }
+    }
+    state.lastEffectorMoveAt = now;
+  }
   if (phase.armReach) {
     const pivot = currentPivot();
     const dx = bounded.x - pivot.x;
@@ -2614,6 +2768,8 @@ function drawBlueprint() {
             ? "PRESSURIZED SAP · CLAMP EACH TIGHT POLYGON TURN"
           : phase.number === 23
             ? "TWIN DRIFTS · TIME THE MULTI-ARM TRACE"
+          : phase.number === 24
+            ? "VISCOUS LOCK · TRACE THROUGH THE HARDENING DRIPS"
         : "MINIATURE BLUEPRINT",
     74,
     235,
@@ -2780,6 +2936,17 @@ function drawBlueprint() {
       "#edc27c",
       9,
     );
+  } else if (phase.number === 24) {
+    const slowed = state.effectorSlowUntil > performance.now();
+    label(
+      slowed
+        ? `VISCOSITY DRAG · ${((state.effectorSlowUntil - performance.now()) / 1000).toFixed(1)}s · THIRD FLIP RESTORES`
+        : `SCALED TRACE · ${state.viscousDripsPassed} DRIP${state.viscousDripsPassed === 1 ? "" : "S"} CLEARED`,
+      75,
+      462,
+      slowed ? "#ffb178" : "#edc27c",
+      9,
+    );
   }
   label(
     phase.number === 1
@@ -2826,6 +2993,8 @@ function drawBlueprint() {
                             ? "SHORT CLAMPS · AVOID HARDENED CLUSTERS · 2.5×"
                           : phase.number === 23
                             ? "MULTI-ARM BLUEPRINT · TRACE BETWEEN OPPOSING DRIFTS"
+                          : phase.number === 24
+                            ? "2.2× WALL TRACE · RELEASE DURING WARNED DRIPS"
                       : `CHECKPOINTS ${state.checkpointIndex}/6 · RECOVER WALL OVERSHOOTS`,
     74,
     496,
@@ -2836,6 +3005,80 @@ function drawBlueprint() {
 
 function drawResinTelegraphs() {
   const phase = currentPhase();
+  if (phase.number === 24) {
+    const warningDrip = state.resinDrips.find((drip) => !drip.falling);
+    const warningLane = warningDrip ? warningDrip.lane : state.nextDripLane;
+    const now = performance.now();
+    context.save();
+    for (let lane = 0; lane < VISCOUS_DRIP_LANES.length; lane += 1) {
+      const x = VISCOUS_DRIP_LANES[lane];
+      const isWarning = lane === warningLane;
+      const glow = context.createLinearGradient(x, 184, x, 523);
+      glow.addColorStop(0, isWarning ? "rgba(255, 180, 70, 0.22)" : "rgba(255, 180, 70, 0.025)");
+      glow.addColorStop(1, isWarning ? "rgba(255, 180, 70, 0.1)" : "rgba(255, 180, 70, 0.02)");
+      context.fillStyle = glow;
+      context.fillRect(x - 15, 184, 30, 339);
+      context.strokeStyle = isWarning
+        ? "rgba(255, 194, 91, 0.96)"
+        : "rgba(223, 166, 91, 0.4)";
+      context.shadowColor = isWarning ? "rgba(255, 171, 56, 0.72)" : "transparent";
+      context.shadowBlur = isWarning ? 13 : 0;
+      context.lineWidth = 2;
+      context.beginPath();
+      context.moveTo(x - 13, 133);
+      context.lineTo(x - 6, 141);
+      context.lineTo(x - 10, 149);
+      context.lineTo(x + 2, 156);
+      context.lineTo(x - 1, 164);
+      context.lineTo(x + 12, 174);
+      context.stroke();
+      context.setLineDash([4, 6]);
+      context.beginPath();
+      context.ellipse(x, 518, 19, 6, 0, 0, Math.PI * 2);
+      context.stroke();
+      context.setLineDash([]);
+    }
+    for (const drip of state.resinDrips) {
+      context.strokeStyle = "rgba(255, 195, 91, 0.5)";
+      context.lineWidth = drip.falling ? 6 : 2;
+      context.beginPath();
+      context.moveTo(drip.x, 190);
+      context.lineTo(drip.x, drip.y - 8);
+      context.stroke();
+      context.fillStyle = drip.falling ? "#ffb64e" : "#d8953c";
+      context.shadowColor = "#ffae3d";
+      context.shadowBlur = drip.falling ? 18 : 10;
+      context.beginPath();
+      context.moveTo(drip.x, drip.y - 13);
+      context.lineTo(drip.x + 8, drip.y - 3);
+      context.lineTo(drip.x + 5, drip.y + 7);
+      context.lineTo(drip.x - 4, drip.y + 11);
+      context.lineTo(drip.x - 9, drip.y + 1);
+      context.closePath();
+      context.fill();
+    }
+    if (state.effectorSlowUntil > now) {
+      const stylus = project(state.pointer);
+      context.strokeStyle = "rgba(255, 137, 84, 0.95)";
+      context.shadowColor = "rgba(255, 105, 62, 0.85)";
+      context.shadowBlur = 17;
+      context.lineWidth = 3;
+      context.beginPath();
+      context.arc(stylus.x, stylus.y, 22, 0, Math.PI * 2);
+      context.stroke();
+    }
+    context.restore();
+    label(
+      state.effectorSlowUntil > now
+        ? `VISCOSITY LOCK · MOMENTUM RECOVERY IN ${((state.effectorSlowUntil - now) / 1000).toFixed(1)}s`
+        : `HARDENING DRIPS · LANE ${warningLane + 1}/3 · RELEASE BEFORE CONTACT`,
+      700,
+      192,
+      state.effectorSlowUntil > now ? "#ffb178" : "#edc27c",
+      10,
+    );
+    return;
+  }
   if (phase.number === 23) {
     const warningLanes = new Set(
       state.resinDrips.filter((drip) => !drip.falling).map((drip) => drip.lane),
@@ -3852,11 +4095,13 @@ function drawWall() {
                                                       ? `PRESSURE SAP · ${Math.ceil(state.integrity / PRESSURE_DRIP_DAMAGE)}/4 HULL PIPS · CLUSTER ${state.nextDripLane + 1}/5`
                                                           : phase.number === 23
                                                             ? `TWIN DRIFTS · ${Math.ceil(state.integrity / TWIN_DRIFT_DAMAGE)}/4 HULL PIPS · ${Math.min(state.twinDriftWavesCleared, 2)}/2 WAVES`
+                                                          : phase.number === 24
+                                                            ? `VISCOUS LOCK · ${Math.ceil(state.integrity / VISCOUS_DRIP_DAMAGE)}/4 HULL PIPS · ${state.viscousDripsPassed} DRIPS CLEARED`
                     : phase.number === 8
                       ? "NARROW CORRIDOR · RELEASE AT EACH CORNER"
                       : `CHECKPOINTS ${state.checkpointIndex}/6 · TENSION ${Math.round(state.tension)}%`,
     672,
-    [21, 22, 23].includes(phase.number) ? 514 : 496,
+    [21, 22, 23, 24].includes(phase.number) ? 514 : 496,
     "#d8c28f",
     11,
   );
@@ -4001,6 +4246,8 @@ function drawLinkage() {
 
   const pointerColor = phase.number === 16 && state.nodeLatched
     ? "#f3bd61"
+    : phase.number === 24 && state.effectorSlowUntil > performance.now()
+      ? "#ff8759"
     : phase.number === 22 && state.active
       ? "#ffbf58"
     : phase.number === 6 && state.activeNode === 1
@@ -4049,6 +4296,14 @@ function drawLinkage() {
       pointerColor,
       10,
     );
+  } else if (phase.number === 24 && state.effectorSlowUntil > performance.now()) {
+    label(
+      `VISCOSITY DRAG · ${((state.effectorSlowUntil - performance.now()) / 1000).toFixed(1)}s`,
+      state.pointer.x + 15,
+      state.pointer.y - 12,
+      pointerColor,
+      10,
+    );
   }
   label(
     phase.number === 2
@@ -4084,6 +4339,8 @@ function drawLinkage() {
                   ? `SEAL LINKAGE · ${currentScale().toFixed(1)}×`
                   : phase.number === 22
                     ? `PRESSURE CLAMP · FIXED ${currentScale().toFixed(1)}×`
+                  : phase.number === 24
+                    ? `VISCOUS TRACE · FIXED ${currentScale().toFixed(1)}×`
           : `2-NODE LINKAGE · ${currentScale().toFixed(1)}×`,
     446,
     286,
@@ -4156,7 +4413,7 @@ function drawActivationPips() {
 
 function drawConveyor() {
   const direction = state.beltReversed ? -1 : 1;
-  if ([3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23].includes(currentPhase().number)) {
+  if ([3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24].includes(currentPhase().number)) {
     drawActivationPips();
     drawBelt(680, 572, 210, direction, `BELT A · ${direction > 0 ? "→" : "←"}`);
     drawBelt(912, 572, 210, -direction, `BELT B · ${direction > 0 ? "←" : "→"}`);
@@ -4202,6 +4459,8 @@ function drawHud() {
                           ? "PRESSURE HULL BREACH"
                       : phase.number === 23
                         ? "TWIN DRIFT HULL BREACH"
+                      : phase.number === 24
+                        ? "VISCOUS HULL BREACH"
           : "LINKAGE OVERLOAD"
       : state.won
         ? "TRACE COMPLETE"
@@ -4249,7 +4508,9 @@ function drawHud() {
                                                 ? "BREACH THE FINALE"
                                               : phase.number === 22
                                                 ? "CLAMP THROUGH PRESSURIZED SAP"
-                                                : "TIME THE TWIN DRIFTS",
+                                                : phase.number === 23
+                                                  ? "TIME THE TWIN DRIFTS"
+                                                  : "RECOVER VISCOUS MOMENTUM",
     72,
     99,
   );
@@ -4281,6 +4542,8 @@ function drawHud() {
               ? `FIXED ${currentScale().toFixed(1)}× · CLUSTER ${state.nextDripLane + 1}/5 · REVERSAL IN ${next}`
           : phase.number === 23
             ? `TWIN SWEEPS ${Math.min(state.twinDriftWavesCleared, 2)}/2 CLEARED · REVERSAL IN ${next}`
+          : phase.number === 24
+            ? `${state.effectorSlowUntil > performance.now() ? "DRAG ACTIVE" : "MOMENTUM READY"} · REVERSAL IN ${next}`
         : phase.number === 19
           ? `SEAL CHECKPOINT ${state.checkpointIndex}/5 · REVERSAL IN ${next}`
       : state.tutorialLocked
@@ -4303,7 +4566,7 @@ function drawHud() {
     context.roundRect(922, 154, 192 * (state.tension / 100), 8, 4);
     context.fill();
   }
-  if ([12, 14, 17, 20, 21, 22].includes(phase.number)) {
+  if ([12, 14, 17, 20, 21, 22, 23, 24].includes(phase.number)) {
     const integrityColor = state.integrity <= 35 ? "#ff6258" : "#f3bd61";
     label(
       phase.number === 12
@@ -4316,6 +4579,8 @@ function drawHud() {
               ? `HULL ${state.integrity}% · ${Math.ceil(state.integrity / PRESSURE_DRIP_DAMAGE)}/4 PIPS`
             : phase.number === 23
               ? `HULL ${state.integrity}% · ${Math.ceil(state.integrity / TWIN_DRIFT_DAMAGE)}/4 PIPS`
+            : phase.number === 24
+              ? `HULL ${state.integrity}% · ${Math.ceil(state.integrity / VISCOUS_DRIP_DAMAGE)}/4 PIPS`
           : `HULL INTEGRITY ${state.integrity}%`,
       922,
       145,
@@ -4385,6 +4650,8 @@ function drawHud() {
                                           ? "Fixed 2.5× · brief clamps · route around hardened clusters · paired belts flip every 3"
                                         : phase.number === 23
                                           ? "Two drops sweep opposite wall halves · trace between waves · paired belts flip every 3"
+                                        : phase.number === 24
+                                          ? "Drip contact slows the effector · third belt reversal restores momentum · protect hull integrity"
                                           : "Trace checkpoints in order · narrow projected corridor · slow-cure blocks last 9.5s",
     72,
     642,
@@ -4403,6 +4670,7 @@ function render() {
   updateFractureDrips();
   updateFinaleDrips();
   updateTwinDriftDrips();
+  updateViscousDrips();
   drawBackground();
   drawBlueprint();
   drawWall();
