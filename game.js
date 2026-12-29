@@ -27,6 +27,8 @@ const SCALE_MULTIPLIERS = [1.5, 2.5];
 const COVERAGE_SAMPLES = 80;
 const TRACE_DECAY_GRACE_MS = 550;
 const TRACE_DECAY_INTERVAL_MS = 140;
+const TENSION_RISE_PER_SECOND = 40;
+const TENSION_RECOVERY_PER_SECOND = 24;
 const BLUEPRINT_BOUNDS = { left: 255, right: 425, top: 285, bottom: 435 };
 const CAVERN_BOUNDS = { left: 670, right: 1120, top: 240, bottom: 495 };
 const PHASES = [
@@ -144,6 +146,24 @@ const PHASES = [
     wallTolerance: 9,
     completionThreshold: 0.92,
   },
+  {
+    number: 9,
+    name: "Stepped Arc",
+    inputPath: [
+      { x: 285, y: 320 },
+      { x: 325, y: 320 },
+      { x: 325, y: 350 },
+      { x: 355, y: 350 },
+      { x: 355, y: 380 },
+      { x: 385, y: 380 },
+      { x: 385, y: 410 },
+      { x: 415, y: 410 },
+    ],
+    inputTolerance: 8,
+    wallTolerance: 16,
+    checkpointRadius: 11,
+    completionThreshold: 0.88,
+  },
 ];
 
 const state = {
@@ -160,6 +180,9 @@ const state = {
   lastCoveredSegment: 0,
   lastCoveredIndex: 0,
   traceDecaying: false,
+  tension: 0,
+  lastTensionAt: 0,
+  lost: false,
   tutorialLocked: false,
   active: false,
   won: false,
@@ -314,9 +337,10 @@ function segmentProgress(segment) {
 
 function phaseComplete() {
   const phase = currentPhase();
-  if (phase.number === 4) {
+  if ([4, 9].includes(phase.number)) {
     return (
       state.checkpointIndex === phase.inputPath.length - 2 &&
+      state.tension < 100 &&
       state.coverage.every((segment) => segmentProgress(segment) >= phase.completionThreshold)
     );
   }
@@ -339,6 +363,7 @@ function setCoverage(segmentIndex, t1, t2) {
 
 function samplePointer() {
   const phase = currentPhase();
+  if (state.won || state.lost) return;
   if (phase.number === 6 && state.armClamped) {
     state.previousSample = null;
     state.traceBreak = true;
@@ -351,8 +376,16 @@ function samplePointer() {
     state.traceBreak = true;
     if (phase.number === 8 && state.active) {
       setStatus("Narrow corridor missed. Release, reposition, and start a fresh burst at the corner.");
+    } else if (phase.number === 9) {
+      state.overshooting = true;
+      setStatus("Wall overshoot! Steer back into the projection corridor before tension maxes out.");
     }
     return;
+  }
+
+  if (phase.number === 9 && state.overshooting) {
+    state.overshooting = false;
+    setStatus(`Overshoot recovered at ${Math.round(state.tension)}% tension. Continue to the next checkpoint.`);
   }
 
   if (phase.number === 6 && phase.nodeSequence[nearest.segment] !== state.activeNode) {
@@ -371,10 +404,11 @@ function samplePointer() {
     return;
   }
 
-  if (phase.number === 4) {
+  if ([4, 9].includes(phase.number)) {
+    const path = currentInputPath();
     const checkpointCount = phase.inputPath.length - 2;
     const checkpoint = state.checkpointIndex < checkpointCount
-      ? phase.inputPath[state.checkpointIndex + 1]
+      ? path[state.checkpointIndex + 1]
       : null;
     if (
       checkpoint &&
@@ -449,7 +483,7 @@ function samplePointer() {
 }
 
 function beginActivation() {
-  if (!state.tutorialLocked || state.won || state.active) return;
+  if (!state.tutorialLocked || state.won || state.lost || state.active) return;
   state.active = true;
   state.previousSample = null;
   state.traceBreak = true;
@@ -466,7 +500,7 @@ function beginActivation() {
     if (currentPhase().number === 8) shiftBlueprintCarrier();
     if (currentPhase().number === 8) {
       setStatus(`Activation ${state.activations}: both belts reversed and the blueprint carrier shifted gently.`);
-    } else if ([3, 5, 6, 7].includes(currentPhase().number)) {
+    } else if ([3, 5, 6, 7, 9].includes(currentPhase().number)) {
       setStatus(`Activation ${state.activations}: both adjacent belts reversed. All three pips lit.`);
     } else {
       setStatus(`Activation ${state.activations}: the idle conveyor reversed direction.`);
@@ -480,6 +514,40 @@ function beginActivation() {
           : `Pantograph activated (${state.activations}). Trace the miniature line.`,
     );
   }
+}
+
+function updateTension() {
+  if (currentPhase().number !== 9 || state.won || state.lost) {
+    state.lastTensionAt = 0;
+    return;
+  }
+  const now = performance.now();
+  if (!state.lastTensionAt) {
+    state.lastTensionAt = now;
+    return;
+  }
+  const elapsed = clamp((now - state.lastTensionAt) / 1000, 0, 0.1);
+  state.lastTensionAt = now;
+  const change = state.overshooting
+    ? state.active ? TENSION_RISE_PER_SECOND * elapsed : 0
+    : -TENSION_RECOVERY_PER_SECOND * elapsed;
+  state.tension = clamp(state.tension + change, 0, 100);
+  if (state.tension >= 100) losePhase();
+}
+
+function losePhase() {
+  if (state.won || state.lost) return;
+  state.lost = true;
+  endActivation();
+  dialogEyebrow.textContent = "LINKAGE OVERLOAD";
+  dialogTitle.textContent = "Tension maxed out";
+  dialogCopy.textContent =
+    "The stylus stayed outside the projected corridor too long. Recover by steering back inside before the linkage reaches its limit.";
+  dialogInstructions.innerHTML =
+    "<li>Restart Phase 9 and trace the staircase checkpoints in order.</li><li>Short corrections bring tension down; prolonged overshoots fill the meter.</li>";
+  dialogAction.textContent = "Retry Phase 9";
+  overlay.hidden = false;
+  setStatus("Linkage tension maxed out. Phase 9 failed.");
 }
 
 function shiftBlueprintCarrier() {
@@ -550,7 +618,7 @@ function endActivation() {
 }
 
 function finishPhase() {
-  if (state.won) return;
+  if (state.won || state.lost) return;
   state.won = true;
   endActivation();
   const phase = currentPhase();
@@ -597,12 +665,18 @@ function finishPhase() {
       "You closed both figure-eight loops across the two scale zones while keeping the wall trace moving.";
     dialogInstructions.innerHTML =
       "<li>Continue to Narrow Throat for the tight-corridor challenge.</li><li>Or replay Phase 7 to practice the twin-loop trace again.</li>";
-  } else {
+  } else if (phase.number === 8) {
     dialogTitle.textContent = "Throat traversed";
     dialogCopy.textContent =
       "You stepped through every narrow corridor corner with short bursts and adapted to the shifting blueprint carrier.";
     dialogInstructions.innerHTML =
-      "<li>All eight phases are complete.</li><li>Replay Phase 8 to practice the narrow-throat trace again.</li>";
+      "<li>Continue to Stepped Arc for the checkpoint and tension challenge.</li><li>Or replay Phase 8 to practice the narrow-throat trace again.</li>";
+  } else {
+    dialogTitle.textContent = "Stepped Arc stabilized";
+    dialogCopy.textContent =
+      "You recovered wall overshoots, completed each checkpoint, and kept linkage tension below its limit.";
+    dialogInstructions.innerHTML =
+      "<li>All nine phases are complete.</li><li>Replay Phase 9 to practice the staircase again.</li>";
   }
   dialogAction.textContent = phase.number < PHASES.length
     ? `Continue to Phase ${phase.number + 1}`
@@ -630,6 +704,9 @@ function showTutorial() {
   state.lastCoveredSegment = 0;
   state.lastCoveredIndex = 0;
   state.traceDecaying = false;
+  state.tension = 0;
+  state.lastTensionAt = 0;
+  state.lost = false;
   state.checkpointIndex = 0;
   state.driftEpoch = performance.now();
   state.overshooting = false;
@@ -688,11 +765,16 @@ function showTutorial() {
       "Trace the closed figure-eight across two pantograph scaling zones. Keep moving while the stylus is active: pauses let the wall progress harden away.";
     dialogInstructions.innerHTML =
       "<li><strong>Trace:</strong> drag with the mouse or hold Space and use the arrows to follow the figure-eight.</li><li><strong>Zones:</strong> trace the upper loop in Zone A at 1.5×, then press T at the crossing for Zone B at 2.5×.</li><li>Keep a steady pace; pauses during an active trace let wall progress decay. Both side conveyors reverse every third activation.</li>";
-  } else {
+  } else if (phase.number === 8) {
     dialogCopy.textContent =
       "Follow the tight projected corridor one short activation burst at a time. Release at every corner before starting the next segment.";
     dialogInstructions.innerHTML =
       "<li><strong>Mouse:</strong> drag one corridor segment, then release at its corner.</li><li><strong>Keyboard:</strong> hold Space, feather the arrows through one segment, then release Space.</li><li>The corridor is narrow. Every third activation reverses both conveyors and gently shifts the blueprint carrier.</li>";
+  } else {
+    dialogCopy.textContent =
+      "Trace the staircase through its checkpoints while recovering any wall overshoots. Overshooting raises linkage tension; return to the projection corridor before the meter fills.";
+    dialogInstructions.innerHTML =
+      "<li>Checkpoints must be reached in order; the tension meter drains while the stylus is back in the corridor.</li><li>Hold an activation away from the path too long and tension maxes out, ending the phase.</li><li>Both adjacent conveyors alternate direction every third activation.</li>";
   }
   scaleToggle.hidden = ![3, 7].includes(phase.number);
   nodeToggle.hidden = phase.number !== 6;
@@ -769,11 +851,17 @@ function lockTutorial() {
                 ? "Node A active. Switch nodes at each offset bend; the paired conveyors reverse every third activation."
                 : phase.number === 7
                   ? "Zone A active. Keep tracing steadily and press T at the crossing to switch scaling zones."
-                  : "Trace one narrow corridor segment per activation; release at each corner.",
+                  : phase.number === 8
+                    ? "Trace one narrow corridor segment per activation; release at each corner."
+                    : "Follow the checkpoints; return to the wall corridor to bleed off tension.",
   );
 }
 
 function handleDialogAction() {
+  if (state.lost) {
+    showTutorial();
+    return;
+  }
   if (!state.won) {
     lockTutorial();
     return;
@@ -812,7 +900,17 @@ function movePointer(point) {
     state.armClamped = false;
     state.pointer = bounded;
   }
-  if (state.active) samplePointer();
+  if (state.active) {
+    samplePointer();
+  } else if (phase.number === 9) {
+    const nearest = nearestPathSegment(state.pointer);
+    if (state.overshooting && nearest.distance <= phase.inputTolerance) {
+      state.overshooting = false;
+      setStatus(`Overshoot recovered at ${Math.round(state.tension)}% tension. Tension is draining.`);
+    } else if (nearest.distance > phase.inputTolerance) {
+      state.overshooting = true;
+    }
+  }
 }
 
 function drawBackground() {
@@ -953,7 +1051,7 @@ function drawBlueprint() {
   }
   context.restore();
 
-  if (phase.number === 4) {
+  if ([4, 9].includes(phase.number)) {
     path.slice(1, -1).forEach((point, index) => {
       const matched = index < state.checkpointIndex;
       context.fillStyle = matched ? "#f3bd61" : "#172522";
@@ -996,7 +1094,9 @@ function drawBlueprint() {
                 ? "NODE A/B SWITCH AT EACH OFFSET BEND"
                 : phase.number === 7
                   ? "ZONE A: UPPER · ZONE B: LOWER · SWAP AT CROSSING"
-                  : "SHORT BURSTS · STOP AT EACH CORNER",
+                  : phase.number === 8
+                    ? "SHORT BURSTS · STOP AT EACH CORNER"
+                    : `CHECKPOINTS ${state.checkpointIndex}/6 · RECOVER WALL OVERSHOOTS`,
     74,
     496,
     "#88b9c0",
@@ -1041,10 +1141,10 @@ function drawResinTelegraphs() {
   label("CEILING CRACKS · INACTIVE DRIP ZONES", 755, 192, "#edc27c", 10);
 }
 
-function drawCorridorWalls(path, halfWidth) {
+function drawCorridorWalls(path, halfWidth, wallColor = "rgba(255, 150, 112, 0.84)") {
   context.save();
   context.lineWidth = 2;
-  context.strokeStyle = "rgba(255, 150, 112, 0.84)";
+  context.strokeStyle = wallColor;
   for (let index = 0; index < path.length - 1; index += 1) {
     const start = path[index];
     const end = path[index + 1];
@@ -1143,29 +1243,51 @@ function drawWall() {
     wallPaths.forEach((wallPath, index) => {
       context.strokeStyle = phase.number === 7
         ? index === 0 ? "rgba(136, 213, 229, 0.12)" : "rgba(255, 191, 88, 0.12)"
-        : "rgba(255, 219, 143, 0.09)";
+        : phase.number === 9 && state.overshooting
+          ? "rgba(255, 94, 82, 0.18)"
+          : "rgba(255, 219, 143, 0.09)";
       context.lineWidth = phase.wallTolerance * 2;
       drawPolyline(wallPath);
       context.stroke();
       context.setLineDash([8, 9]);
       context.strokeStyle = phase.number === 7
         ? index === 0 ? "rgba(136, 213, 229, 0.68)" : "rgba(255, 191, 88, 0.68)"
-        : "rgba(255, 219, 143, 0.64)";
+        : phase.number === 9 && state.overshooting
+          ? "rgba(255, 94, 82, 0.92)"
+          : "rgba(255, 219, 143, 0.64)";
       context.lineWidth = 4;
       drawPolyline(wallPath);
       context.stroke();
     });
   }
   if (phase.number === 8) drawCorridorWalls(path, phase.wallTolerance);
+  if (phase.number === 9) {
+    drawCorridorWalls(
+      path,
+      phase.wallTolerance,
+      state.overshooting ? "rgba(255, 82, 74, 0.98)" : "rgba(255, 190, 109, 0.78)",
+    );
+  }
   context.restore();
 
-  context.fillStyle = "rgba(255, 219, 143, 0.84)";
   for (const wallPath of wallPaths) {
-    for (const point of wallPath) {
-      context.beginPath();
-      context.arc(point.x, point.y, 7, 0, Math.PI * 2);
-      context.fill();
-    }
+    wallPath.forEach((point, index) => {
+      if (phase.number === 9 && index > 0 && index < wallPath.length - 1) {
+        const matched = index <= state.checkpointIndex;
+        context.fillStyle = matched ? "#f3bd61" : "#172522";
+        context.strokeStyle = matched ? "#ffe0a0" : "#a9c9bd";
+        context.lineWidth = 2;
+        context.beginPath();
+        context.arc(point.x, point.y, 9, 0, Math.PI * 2);
+        context.fill();
+        context.stroke();
+      } else {
+        context.fillStyle = "rgba(255, 219, 143, 0.84)";
+        context.beginPath();
+        context.arc(point.x, point.y, 7, 0, Math.PI * 2);
+        context.fill();
+      }
+    });
   }
   label(
     phase.number === 1
@@ -1184,7 +1306,9 @@ function drawWall() {
                   ? `OFFSET TRACE · NODE ${state.activeNode === 0 ? "A" : "B"} ACTIVE`
                   : phase.number === 7
                     ? "TWIN LOOPS · ZONE A 1.5× · ZONE B 2.5×"
-                    : "NARROW CORRIDOR · RELEASE AT EACH CORNER",
+                    : phase.number === 8
+                      ? "NARROW CORRIDOR · RELEASE AT EACH CORNER"
+                      : `CHECKPOINTS ${state.checkpointIndex}/6 · TENSION ${Math.round(state.tension)}%`,
     672,
     496,
     "#d8c28f",
@@ -1248,11 +1372,15 @@ function drawLinkage() {
   context.restore();
 
   if (phase.number >= 2) {
-    context.fillStyle = "rgba(255, 224, 155, 0.12)";
+    context.fillStyle = phase.number === 9 && state.overshooting
+      ? "rgba(255, 82, 74, 0.16)"
+      : "rgba(255, 224, 155, 0.12)";
     context.beginPath();
     context.arc(output.x, output.y, phase.wallTolerance, 0, Math.PI * 2);
     context.fill();
-    context.strokeStyle = "rgba(255, 224, 155, 0.55)";
+    context.strokeStyle = phase.number === 9 && state.overshooting
+      ? "rgba(255, 82, 74, 0.9)"
+      : "rgba(255, 224, 155, 0.55)";
     context.lineWidth = 2;
     context.setLineDash([4, 5]);
     context.beginPath();
@@ -1272,11 +1400,18 @@ function drawLinkage() {
 
   const pointerColor = phase.number === 6 && state.activeNode === 1
     ? "#e1a8ff"
+    : phase.number === 9 && state.overshooting
+      ? "#ff6258"
     : phase.number === 7 && state.scaleIndex === 1
       ? "#ffbf58"
       : "#96e2e8";
   node(state.pointer.x, state.pointer.y, pointerColor, state.active ? 12 : 10);
-  node(output.x, output.y, "#ffe09b", state.active ? 13 : 11);
+  node(
+    output.x,
+    output.y,
+    phase.number === 9 && state.overshooting ? "#ff6258" : "#ffe09b",
+    state.active ? 13 : 11,
+  );
   if (phase.number === 6) {
     label(
       `NODE ${state.activeNode === 0 ? "A" : "B"}`,
@@ -1305,6 +1440,8 @@ function drawLinkage() {
             ? "FOSSILIZED PIVOT"
             : phase.number === 7
               ? `ZONE ${state.scaleIndex === 0 ? "A" : "B"} PIVOT`
+              : phase.number === 9
+                ? "TENSION LINKAGE"
               : "FIXED PIVOT",
     pivot.x - 43,
     pivot.y + 45,
@@ -1316,7 +1453,9 @@ function drawLinkage() {
       ? `NODE ${state.activeNode === 0 ? "A" : "B"} ACTIVE · N TO SWAP`
       : phase.number === 7
         ? `ZONE ${state.scaleIndex === 0 ? "A" : "B"} · ${currentScale().toFixed(1)}× · T TO SWAP`
-        : `2-NODE LINKAGE · ${currentScale().toFixed(1)}×`,
+        : phase.number === 9
+          ? `TENSION ${Math.round(state.tension)}% · RECOVER OVERSHOOTS`
+          : `2-NODE LINKAGE · ${currentScale().toFixed(1)}×`,
     446,
     286,
     "#d9c18f",
@@ -1388,7 +1527,7 @@ function drawActivationPips() {
 
 function drawConveyor() {
   const direction = state.beltReversed ? -1 : 1;
-  if ([3, 5, 6, 7, 8].includes(currentPhase().number)) {
+  if ([3, 5, 6, 7, 8, 9].includes(currentPhase().number)) {
     drawActivationPips();
     drawBelt(680, 572, 210, direction, `BELT A · ${direction > 0 ? "→" : "←"}`);
     drawBelt(912, 572, 210, -direction, `BELT B · ${direction > 0 ? "←" : "→"}`);
@@ -1413,8 +1552,10 @@ function drawHud() {
   context.fillStyle = "#f4eee2";
   context.font = '700 22px "Manrope", "Segoe UI", sans-serif';
   context.fillText(
-    state.won
-      ? "TRACE COMPLETE"
+    state.lost
+      ? "LINKAGE OVERLOAD"
+      : state.won
+        ? "TRACE COMPLETE"
       : phase.number === 1
         ? "TRACE THE WALL LINE"
         : phase.number === 2
@@ -1429,7 +1570,9 @@ function drawHud() {
                     ? "SWAP LINKAGE NODES"
                     : phase.number === 7
                       ? "TRACE TWIN LOOPS"
-                      : "STEP THROUGH THE THROAT",
+                      : phase.number === 8
+                        ? "STEP THROUGH THE THROAT"
+                        : "TRACE THE STEPPED ARC",
     72,
     99,
   );
@@ -1457,6 +1600,18 @@ function drawHud() {
     "#c4d0c4",
     10,
   );
+  if (phase.number === 9) {
+    const tensionColor = state.tension >= 70 ? "#ff6258" : "#f3bd61";
+    label(`LINKAGE TENSION ${Math.round(state.tension)}%`, 922, 145, tensionColor, 10);
+    context.fillStyle = "rgba(240, 225, 192, 0.2)";
+    context.beginPath();
+    context.roundRect(922, 154, 192, 8, 4);
+    context.fill();
+    context.fillStyle = tensionColor;
+    context.beginPath();
+    context.roundRect(922, 154, 192 * (state.tension / 100), 8, 4);
+    context.fill();
+  }
 
   context.fillStyle = "rgba(7, 13, 13, 0.48)";
   context.beginPath();
@@ -1481,7 +1636,9 @@ function drawHud() {
                   ? "Press N at each bend to swap nodes · keep the arm within pivot reach"
                   : phase.number === 7
                     ? "Trace steadily; press T at the crossing to swap zones · progress decays during pauses"
-                    : "One short activation per segment · release at corners · carriers shift every third",
+                    : phase.number === 8
+                      ? "One short activation per segment · release at corners · carriers shift every third"
+                      : "Recover overshoots before tension maxes · clear checkpoints in order · flips every 3",
     72,
     642,
   );
@@ -1489,6 +1646,7 @@ function drawHud() {
 
 function render() {
   updateTraceDecay();
+  updateTension();
   drawBackground();
   drawBlueprint();
   drawWall();
@@ -1499,7 +1657,7 @@ function render() {
 }
 
 canvas.addEventListener("pointerdown", (event) => {
-  if (!state.tutorialLocked || state.won) return;
+  if (!state.tutorialLocked || state.won || state.lost) return;
   const point = toCanvasPoint(event);
   if (point.x < 440 && point.y > 190 && point.y < 535) {
     canvas.setPointerCapture(event.pointerId);
@@ -1524,19 +1682,24 @@ window.addEventListener("keydown", (event) => {
     return;
   }
 
-  if (event.key.toLowerCase() === "t" && [3, 7].includes(currentPhase().number) && !state.won) {
+  if (
+    event.key.toLowerCase() === "t" &&
+    [3, 7].includes(currentPhase().number) &&
+    !state.won &&
+    !state.lost
+  ) {
     event.preventDefault();
     toggleScale();
     return;
   }
 
-  if (event.key.toLowerCase() === "n" && currentPhase().number === 6 && !state.won) {
+  if (event.key.toLowerCase() === "n" && currentPhase().number === 6 && !state.won && !state.lost) {
     event.preventDefault();
     toggleNode();
     return;
   }
 
-  if (!state.tutorialLocked || state.won) return;
+  if (!state.tutorialLocked || state.won || state.lost) return;
   const step = [4, 8].includes(currentPhase().number) ? 2 : 5;
   const moves = {
     ArrowLeft: [-step, 0],
@@ -1547,7 +1710,10 @@ window.addEventListener("keydown", (event) => {
 
   if (event.code === "Space") {
     event.preventDefault();
-    if (!event.repeat) beginActivation();
+    if (!event.repeat) {
+      beginActivation();
+      if (currentPhase().number === 9) samplePointer();
+    }
     return;
   }
 
