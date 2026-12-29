@@ -10,6 +10,7 @@ const dialogInstructions = document.getElementById("dialog-instructions");
 const dialogAction = document.getElementById("dialog-action");
 const statusText = document.getElementById("game-status");
 const restartButton = document.getElementById("restart-button");
+const phaseTag = document.getElementById("phase-tag");
 
 if (!context) {
   throw new Error("This browser does not support the Canvas 2D API.");
@@ -17,26 +18,54 @@ if (!context) {
 
 const WIDTH = canvas.width;
 const HEIGHT = canvas.height;
-const INPUT_START = 290;
-const INPUT_END = 410;
-const INPUT_LINE_Y = 360;
 const PIVOT_X = 520;
 const PIVOT_Y = 360;
 const SCALE = 2;
-const COVERAGE_SAMPLES = 120;
+const COVERAGE_SAMPLES = 80;
 const BLUEPRINT_BOUNDS = { left: 255, right: 425, top: 285, bottom: 435 };
-const coverage = new Uint8Array(COVERAGE_SAMPLES);
+const PHASES = [
+  {
+    number: 1,
+    name: "Cavern Entry",
+    inputPath: [
+      { x: 290, y: 360 },
+      { x: 410, y: 360 },
+    ],
+    inputTolerance: 20,
+    wallTolerance: 40,
+    completionThreshold: 0.94,
+  },
+  {
+    number: 2,
+    name: "Hinge Calibration",
+    inputPath: [
+      { x: 340, y: 300 },
+      { x: 340, y: 380 },
+      { x: 420, y: 380 },
+    ],
+    inputTolerance: 24,
+    wallTolerance: 48,
+    completionThreshold: 0.9,
+  },
+];
 
 const state = {
+  phaseIndex: 0,
   tutorialLocked: false,
   active: false,
   won: false,
-  previousT: null,
+  previousSample: null,
   activations: 0,
   beltReversed: false,
-  pointer: { x: INPUT_START, y: INPUT_LINE_Y },
+  pointer: { x: 290, y: 360 },
+  coverage: [],
   trace: [],
+  traceBreak: false,
 };
+
+function currentPhase() {
+  return PHASES[state.phaseIndex];
+}
 
 function setStatus(message) {
   statusText.textContent = message;
@@ -61,48 +90,83 @@ function project(point) {
   };
 }
 
-function progress() {
-  let covered = 0;
-  for (const sample of coverage) covered += sample;
-  return covered / COVERAGE_SAMPLES;
+function nearestPathSegment(point) {
+  const path = currentPhase().inputPath;
+  let nearest = null;
+
+  for (let index = 0; index < path.length - 1; index += 1) {
+    const start = path[index];
+    const end = path[index + 1];
+    const dx = end.x - start.x;
+    const dy = end.y - start.y;
+    const lengthSquared = dx * dx + dy * dy;
+    const t = clamp(
+      ((point.x - start.x) * dx + (point.y - start.y) * dy) / lengthSquared,
+      0,
+      1,
+    );
+    const projectedPoint = { x: start.x + t * dx, y: start.y + t * dy };
+    const distance = Math.hypot(point.x - projectedPoint.x, point.y - projectedPoint.y);
+
+    if (!nearest || distance < nearest.distance) {
+      nearest = { segment: index, t, distance };
+    }
+  }
+
+  return nearest;
 }
 
-function setCoverage(t1, t2) {
+function progress() {
+  let covered = 0;
+  for (const segment of state.coverage) {
+    for (const sample of segment) covered += sample;
+  }
+  return covered / (state.coverage.length * COVERAGE_SAMPLES);
+}
+
+function setCoverage(segmentIndex, t1, t2) {
   const low = clamp(Math.floor(Math.min(t1, t2) * COVERAGE_SAMPLES), 0, COVERAGE_SAMPLES - 1);
   const high = clamp(Math.ceil(Math.max(t1, t2) * COVERAGE_SAMPLES), 0, COVERAGE_SAMPLES - 1);
-  for (let index = low; index <= high; index += 1) coverage[index] = 1;
+  for (let index = low; index <= high; index += 1) state.coverage[segmentIndex][index] = 1;
 }
 
 function samplePointer() {
-  const { x, y } = state.pointer;
-  const onBlueprintLine =
-    x >= INPUT_START - 8 &&
-    x <= INPUT_END + 8 &&
-    Math.abs(y - INPUT_LINE_Y) <= 20;
-
-  if (!onBlueprintLine) {
-    state.previousT = null;
+  const nearest = nearestPathSegment(state.pointer);
+  if (nearest.distance > currentPhase().inputTolerance) {
+    state.previousSample = null;
+    state.traceBreak = true;
     return;
   }
 
-  const t = clamp((x - INPUT_START) / (INPUT_END - INPUT_START), 0, 1);
-  if (state.previousT === null) setCoverage(t, t);
-  else setCoverage(state.previousT, t);
-  state.previousT = t;
+  const previous = state.previousSample;
+  if (!previous) {
+    setCoverage(nearest.segment, nearest.t, nearest.t);
+  } else if (previous.segment === nearest.segment) {
+    setCoverage(nearest.segment, previous.t, nearest.t);
+  } else if (nearest.segment === previous.segment + 1) {
+    setCoverage(previous.segment, previous.t, 1);
+    setCoverage(nearest.segment, 0, nearest.t);
+  } else if (nearest.segment === previous.segment - 1) {
+    setCoverage(previous.segment, previous.t, 0);
+    setCoverage(nearest.segment, 1, nearest.t);
+  }
+  state.previousSample = { segment: nearest.segment, t: nearest.t };
 
   const output = project(state.pointer);
   const last = state.trace[state.trace.length - 1];
   if (!last || Math.hypot(last.x - output.x, last.y - output.y) > 2) {
-    state.trace.push(output);
+    state.trace.push({ ...output, breakBefore: state.traceBreak });
+    state.traceBreak = false;
   }
 
-  if (progress() >= 0.94) finishPhase();
+  if (progress() >= currentPhase().completionThreshold) finishPhase();
 }
 
 function beginActivation() {
   if (!state.tutorialLocked || state.won || state.active) return;
   state.active = true;
-  state.previousT = null;
+  state.previousSample = null;
+  state.traceBreak = true;
   state.activations += 1;
 
   if (state.activations % 3 === 0) {
@@ -115,7 +179,7 @@ function beginActivation() {
 
 function endActivation() {
   state.active = false;
-  state.previousT = null;
+  state.previousSample = null;
 }
 
 function finishPhase() {
@@ -123,45 +187,70 @@ function finishPhase() {
   state.won = true;
   endActivation();
   dialogEyebrow.textContent = "BLUEPRINT COMPLETE";
-  dialogTitle.textContent = "A perfect projection";
-  dialogCopy.textContent =
-    "You traced the miniature line onto the cavern wall. The pantograph is calibrated and the cavern remains hazard-free.";
-  dialogInstructions.innerHTML =
-    "<li>The phase is complete.</li><li>Choose restart to trace it again.</li>";
-  dialogAction.textContent = "Restart phase";
+  if (state.phaseIndex === 0) {
+    dialogTitle.textContent = "A perfect projection";
+    dialogCopy.textContent =
+      "You traced the miniature line onto the cavern wall. The pantograph is calibrated and the cavern remains hazard-free.";
+    dialogInstructions.innerHTML =
+      "<li>Continue to hinge calibration for the next tracing challenge.</li><li>Or restart to try this line again.</li>";
+    dialogAction.textContent = "Continue to Phase 2";
+  } else {
+    dialogTitle.textContent = "Hinge calibrated";
+    dialogCopy.textContent =
+      "You followed both projection rays and traced the L-shaped blueprint across the wall.";
+    dialogInstructions.innerHTML =
+      "<li>Both calibration phases are complete.</li><li>Restart Phase 2 to practice the hinge trace again.</li>";
+    dialogAction.textContent = "Replay Phase 2";
+  }
   overlay.hidden = false;
-  setStatus("Blueprint complete. Phase 1 cleared!");
+  setStatus(`Blueprint complete. Phase ${currentPhase().number} cleared!`);
 }
 
 function showTutorial() {
+  const phase = currentPhase();
   state.tutorialLocked = false;
   state.active = false;
   state.won = false;
-  state.previousT = null;
+  state.previousSample = null;
   state.activations = 0;
   state.beltReversed = false;
-  state.pointer = { x: INPUT_START, y: INPUT_LINE_Y };
+  state.pointer = { ...phase.inputPath[0] };
+  state.coverage = phase.inputPath.slice(1).map(() => new Uint8Array(COVERAGE_SAMPLES));
   state.trace = [];
-  coverage.fill(0);
-  dialogEyebrow.textContent = "PHASE 01 · CALIBRATION";
-  dialogTitle.textContent = "Cavern Entry";
-  dialogCopy.textContent =
-    "Learn the two-node amber pantograph. Trace the miniature straight line and watch the pivot project it onto the giant wall.";
-  dialogInstructions.innerHTML =
-    "<li><strong>Mouse:</strong> click and drag along the blueprint line.</li><li><strong>Keyboard:</strong> hold Space and use the arrow keys.</li><li>No resin drips are active in this introductory cavern.</li>";
+  state.traceBreak = false;
+  document.title = `Amber Pantograph — ${phase.name}`;
+  phaseTag.textContent = `PHASE 0${phase.number} · ${phase.name.toUpperCase()}`;
+  dialogEyebrow.textContent = `PHASE 0${phase.number} · CALIBRATION`;
+  dialogTitle.textContent = phase.name;
+  dialogCopy.textContent = phase.number === 1
+    ? "Learn the two-node amber pantograph. Trace the miniature straight line and watch the pivot project it onto the giant wall."
+    : "Calibrate the two-node hinge by tracing an L-shaped blueprint. Follow the two faint projection rays and keep the wall stylus inside their wide tolerance.";
+  dialogInstructions.innerHTML = phase.number === 1
+    ? "<li><strong>Mouse:</strong> click and drag along the blueprint line.</li><li><strong>Keyboard:</strong> hold Space and use the arrow keys.</li><li>No resin drips are active in this introductory cavern.</li>"
+    : "<li><strong>Mouse:</strong> click and drag around both sides of the L.</li><li><strong>Keyboard:</strong> hold Space and use the arrow keys.</li><li>The wide tolerance helps you stay inside the faint wall projection rays.</li>";
   dialogAction.textContent = "Lock tutorial & begin";
   overlay.hidden = false;
-  setStatus("Tutorial ready. Lock in when you are ready to trace.");
+  setStatus(`${phase.name} ready. Lock in when you are ready to trace.`);
 }
 
 function lockTutorial() {
-  if (state.won) {
-    showTutorial();
-  }
   state.tutorialLocked = true;
   overlay.hidden = true;
   canvas.focus();
-  setStatus("Tutorial locked. Trace the straight blueprint line onto the wall.");
+  setStatus(state.phaseIndex === 0
+    ? "Tutorial locked. Trace the straight blueprint line onto the wall."
+    : "Hinge locked. Follow both L-shaped projection rays across the wall.");
+}
+
+function handleDialogAction() {
+  if (!state.won) {
+    lockTutorial();
+    return;
+  }
+  if (state.phaseIndex < PHASES.length - 1) {
+    state.phaseIndex += 1;
+  }
+  showTutorial();
 }
 
 function movePointer(point) {
@@ -245,7 +334,17 @@ function drawPanel(x, y, width, height, fill, stroke) {
   context.stroke();
 }
 
+function drawPolyline(points) {
+  context.beginPath();
+  context.moveTo(points[0].x, points[0].y);
+  for (let index = 1; index < points.length; index += 1) {
+    context.lineTo(points[index].x, points[index].y);
+  }
+}
+
 function drawBlueprint() {
+  const phase = currentPhase();
+  const path = phase.inputPath;
   drawPanel(54, 202, 370, 326, "rgba(14, 25, 27, 0.82)", "rgba(119, 177, 194, 0.55)");
   context.save();
   context.beginPath();
@@ -270,25 +369,40 @@ function drawBlueprint() {
 
   label("MINIATURE BLUEPRINT", 74, 235, "#b4d7dc", 15);
   context.save();
-  context.setLineDash([7, 8]);
-  context.strokeStyle = "rgba(136, 213, 229, 0.78)";
-  context.lineWidth = 4;
-  context.beginPath();
-  context.moveTo(INPUT_START, INPUT_LINE_Y);
-  context.lineTo(INPUT_END, INPUT_LINE_Y);
+  context.lineCap = "round";
+  context.lineJoin = "round";
+  context.strokeStyle = "rgba(136, 213, 229, 0.12)";
+  context.lineWidth = phase.inputTolerance * 2;
+  drawPolyline(path);
   context.stroke();
   context.restore();
 
-  for (const x of [INPUT_START, INPUT_END]) {
-    context.fillStyle = "#c3edf0";
+  context.save();
+  context.setLineDash([7, 8]);
+  context.strokeStyle = "rgba(136, 213, 229, 0.78)";
+  context.lineWidth = 4;
+  drawPolyline(path);
+  context.stroke();
+  context.restore();
+
+  path.forEach((point, index) => {
+    context.fillStyle = index === 1 && path.length > 2 ? "#f3bd61" : "#c3edf0";
     context.beginPath();
-    context.arc(x, INPUT_LINE_Y, 7, 0, Math.PI * 2);
+    context.arc(point.x, point.y, index === 1 && path.length > 2 ? 6 : 7, 0, Math.PI * 2);
     context.fill();
-  }
-  label("TRACE THIS LINE", 74, 496, "#88b9c0", 12);
+  });
+  label(
+    phase.number === 1 ? "TRACE THIS LINE" : "FOLLOW BOTH L-SEGMENTS",
+    74,
+    496,
+    "#88b9c0",
+    12,
+  );
 }
 
 function drawWall() {
+  const phase = currentPhase();
+  const path = phase.inputPath.map(project);
   drawPanel(646, 202, 500, 326, "rgba(63, 55, 39, 0.78)", "rgba(243, 183, 79, 0.42)");
   context.save();
   context.beginPath();
@@ -314,21 +428,32 @@ function drawWall() {
 
   label("GIANT WALL", 672, 235, "#f1d49b", 15);
   context.save();
+  context.lineCap = "round";
+  context.lineJoin = "round";
+  context.strokeStyle = "rgba(255, 219, 143, 0.09)";
+  context.lineWidth = phase.wallTolerance * 2;
+  drawPolyline(path);
+  context.stroke();
   context.setLineDash([8, 9]);
   context.strokeStyle = "rgba(255, 219, 143, 0.64)";
   context.lineWidth = 4;
-  context.beginPath();
-  context.moveTo(740, INPUT_LINE_Y);
-  context.lineTo(980, INPUT_LINE_Y);
+  drawPolyline(path);
   context.stroke();
   context.restore();
 
   context.fillStyle = "rgba(255, 219, 143, 0.84)";
-  for (const x of [740, 980]) {
+  for (const point of path) {
     context.beginPath();
-    context.arc(x, INPUT_LINE_Y, 7, 0, Math.PI * 2);
+    context.arc(point.x, point.y, 7, 0, Math.PI * 2);
     context.fill();
   }
+  label(
+    phase.number === 1 ? "PROJECTED BLUEPRINT" : "FAINT RAYS · KEEP STYLUS INSIDE",
+    672,
+    496,
+    "#d8c28f",
+    11,
+  );
 
   if (state.trace.length > 0) {
     context.save();
@@ -341,7 +466,11 @@ function drawWall() {
     context.beginPath();
     context.moveTo(state.trace[0].x, state.trace[0].y);
     for (let index = 1; index < state.trace.length; index += 1) {
-      context.lineTo(state.trace[index].x, state.trace[index].y);
+      if (state.trace[index].breakBefore) {
+        context.moveTo(state.trace[index].x, state.trace[index].y);
+      } else {
+        context.lineTo(state.trace[index].x, state.trace[index].y);
+      }
     }
     context.stroke();
     if (state.trace.length === 1) {
@@ -364,6 +493,7 @@ function label(text, x, y, color, size) {
 
 function drawLinkage() {
   const output = project(state.pointer);
+  const phase = currentPhase();
   context.save();
   context.lineCap = "round";
   context.shadowColor = "rgba(255, 190, 82, 0.7)";
@@ -378,6 +508,20 @@ function drawLinkage() {
   context.stroke();
   context.restore();
 
+  if (phase.number === 2) {
+    context.fillStyle = "rgba(255, 224, 155, 0.12)";
+    context.beginPath();
+    context.arc(output.x, output.y, phase.wallTolerance, 0, Math.PI * 2);
+    context.fill();
+    context.strokeStyle = "rgba(255, 224, 155, 0.55)";
+    context.lineWidth = 2;
+    context.setLineDash([4, 5]);
+    context.beginPath();
+    context.arc(output.x, output.y, phase.wallTolerance, 0, Math.PI * 2);
+    context.stroke();
+    context.setLineDash([]);
+  }
+
   context.fillStyle = "#f4bd61";
   context.beginPath();
   context.arc(PIVOT_X, PIVOT_Y, 16, 0, Math.PI * 2);
@@ -389,8 +533,8 @@ function drawLinkage() {
 
   node(state.pointer.x, state.pointer.y, "#96e2e8", state.active ? 12 : 10);
   node(output.x, output.y, "#ffe09b", state.active ? 13 : 11);
-  label("FIXED PIVOT", PIVOT_X - 43, 405, "#efd49c", 11);
-  label("2-NODE · BASELINE 2×", 446, 286, "#d9c18f", 11);
+  label(phase.number === 2 ? "HINGE PIVOT" : "FIXED PIVOT", PIVOT_X - 43, 405, "#efd49c", 11);
+  label("2-NODE LINKAGE · 2×", 446, 286, "#d9c18f", 11);
 }
 
 function node(x, y, color, radius) {
@@ -447,12 +591,17 @@ function drawConveyor() {
 function drawHud() {
   context.fillStyle = "rgba(8, 15, 15, 0.56)";
   context.beginPath();
-  context.roundRect(54, 40, 240, 80, 10);
+  context.roundRect(54, 40, 336, 80, 10);
   context.fill();
-  label("PHASE 01 / CAVERN ENTRY", 72, 68, "#f4bd61", 12);
+  const phase = currentPhase();
+  label(`PHASE 0${phase.number} / ${phase.name.toUpperCase()}`, 72, 68, "#f4bd61", 12);
   context.fillStyle = "#f4eee2";
   context.font = '700 22px "Manrope", "Segoe UI", sans-serif';
-  context.fillText(state.won ? "TRACE COMPLETE" : "TRACE THE WALL LINE", 72, 99);
+  context.fillText(
+    state.won ? "TRACE COMPLETE" : phase.number === 1 ? "TRACE THE WALL LINE" : "TRACE THE L-SHAPE",
+    72,
+    99,
+  );
 
   const percent = Math.round(progress() * 100);
   label(`TRACE ${percent}%`, 922, 62, "#f4e7cb", 12);
@@ -483,9 +632,11 @@ function drawHud() {
   context.fillStyle = "#c2cec5";
   context.font = '500 13px "Manrope", "Segoe UI", sans-serif';
   context.fillText(
-    state.tutorialLocked
-      ? "Drag along the miniature line · Space + arrows also works · R restarts"
-      : "Lock the tutorial to activate the pantograph",
+    !state.tutorialLocked
+      ? "Lock the tutorial to activate the pantograph"
+      : phase.number === 1
+        ? "Drag along the miniature line · Space + arrows also works · R restarts"
+        : "Keep the stylus inside the faint rays · trace both segments · R restarts",
     72,
     642,
   );
@@ -555,7 +706,8 @@ window.addEventListener("keyup", (event) => {
   if (event.code === "Space") endActivation();
 });
 
-dialogAction.addEventListener("click", lockTutorial);
+dialogAction.addEventListener("click", handleDialogAction);
 restartButton.addEventListener("click", showTutorial);
 
+showTutorial();
 render();
