@@ -120,7 +120,7 @@ const VISCOUS_DRIP_SPEED = 110;
 const VISCOUS_DRIP_DAMAGE = 25;
 const VISCOUS_SLOW_DURATION_MS = 2200;
 const VISCOUS_SLOWED_SPEED = 70;
-const VISCOUS_DRIP_LANES = [740, 850, 960];
+const VISCOUS_DRIP_LANES = [760, 850, 960];
 const PRESSURE_SCALE = 2.5;
 const PRESSURE_FIRST_DRIP_MS = 1350;
 const PRESSURE_DRIP_WARNING_MS = 650;
@@ -1810,7 +1810,7 @@ function updateViscousDrips() {
       state.lastEffectorMoveAt = now;
       const remainingPips = Math.ceil(state.integrity / VISCOUS_DRIP_DAMAGE);
       setStatus(
-        `Hardening resin hit: movement slowed for ${Math.ceil(VISCOUS_SLOW_DURATION_MS / 1000)}s. ${remainingPips} hull pip${remainingPips === 1 ? "" : "s"} left; activation three restores momentum.`,
+        `Hardening resin hit: movement slowed for ${(VISCOUS_SLOW_DURATION_MS / 1000).toFixed(1)}s. ${remainingPips} hull pip${remainingPips === 1 ? "" : "s"} left; activation three restores momentum.`,
       );
     }
   }
@@ -4096,7 +4096,7 @@ function drawWall() {
                                                           : phase.number === 23
                                                             ? `TWIN DRIFTS · ${Math.ceil(state.integrity / TWIN_DRIFT_DAMAGE)}/4 HULL PIPS · ${Math.min(state.twinDriftWavesCleared, 2)}/2 WAVES`
                                                           : phase.number === 24
-                                                            ? `VISCOUS LOCK · ${Math.ceil(state.integrity / VISCOUS_DRIP_DAMAGE)}/4 HULL PIPS · ${state.viscousDripsPassed} DRIPS CLEARED`
+                                                            ? `VISCOUS LOCK · ${Math.ceil(state.integrity / VISCOUS_DRIP_DAMAGE)}/4 HULL PIPS · ${state.viscousDripsPassed} DRIP${state.viscousDripsPassed === 1 ? "" : "S"} CLEARED`
                     : phase.number === 8
                       ? "NARROW CORRIDOR · RELEASE AT EACH CORNER"
                       : `CHECKPOINTS ${state.checkpointIndex}/6 · TENSION ${Math.round(state.tension)}%`,
