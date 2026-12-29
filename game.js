@@ -45,6 +45,18 @@ const BELT_TAX_DRIP_WARNING_MS = 1300;
 const BELT_TAX_DRIP_INTERVAL_MS = 6000;
 const BELT_TAX_DRIP_SPEED = 48;
 const BELT_TAX_INTEGRITY_DAMAGE = 35;
+const CRUSTED_FIRST_DRIP_MS = 1400;
+const CRUSTED_DRIP_WARNING_MS = 1100;
+const CRUSTED_DRIP_INTERVAL_MS = 9000;
+const CRUSTED_DRIP_SPEED = 55;
+const CRUSTED_BLOCK_DURATION_MS = 5200;
+const CRUSTED_BLOCK_RADIUS = 28;
+const CRUSTED_PERIMETER = [
+  { edge: "upper", x: 820, y: 240 },
+  { edge: "right", x: 920, y: 360 },
+  { edge: "lower", x: 820, y: 480 },
+  { edge: "left", x: 720, y: 360 },
+];
 const BLUEPRINT_BOUNDS = { left: 255, right: 425, top: 285, bottom: 435 };
 const CAVERN_BOUNDS = { left: 670, right: 1120, top: 240, bottom: 495 };
 const PHASES = [
@@ -226,6 +238,20 @@ const PHASES = [
     wallTolerance: 30,
     completionThreshold: 0.9,
   },
+  {
+    number: 13,
+    name: "Crusted Sill",
+    inputPath: [
+      { x: 320, y: 300 },
+      { x: 420, y: 300 },
+      { x: 420, y: 420 },
+      { x: 320, y: 420 },
+      { x: 320, y: 300 },
+    ],
+    inputTolerance: 14,
+    wallTolerance: 26,
+    completionThreshold: 0.92,
+  },
 ];
 
 const state = {
@@ -253,6 +279,8 @@ const state = {
   beltReversed: false,
   activationPips: 0,
   resinDrips: [],
+  resinBlocks: [],
+  resinBlocksCreated: 0,
   nextDripAt: 0,
   nextDripLane: 0,
   integrity: 100,
@@ -412,6 +440,14 @@ function phaseComplete() {
       progress() >= phase.completionThreshold
     );
   }
+  if (phase.number === 13) {
+    return (
+      state.activations >= 3 &&
+      state.resinBlocksCreated > 0 &&
+      state.resinBlocks.length === 0 &&
+      progress() >= phase.completionThreshold
+    );
+  }
   if ([4, 9].includes(phase.number)) {
     return (
       state.checkpointIndex === phase.inputPath.length - 2 &&
@@ -508,6 +544,17 @@ function samplePointer() {
 
   const output = project(state.pointer);
   if (
+    phase.number === 13 &&
+    state.resinBlocks.some(
+      (block) => Math.hypot(output.x - block.x, output.y - block.y) <= block.radius,
+    )
+  ) {
+    state.previousSample = null;
+    state.traceBreak = true;
+    setStatus("Hardened resin blocks this edge. Trace the clear perimeter and return after it thaws.");
+    return;
+  }
+  if (
     currentPhase().number === 3 &&
     (output.x < CAVERN_BOUNDS.left ||
       output.x > CAVERN_BOUNDS.right ||
@@ -583,7 +630,7 @@ function beginActivation() {
           ? "Activation 3: both belts reversed and the blueprint node is moving away from the drip lane."
           : `Activation ${state.activations}: both belts reversed; the node is moving toward the drip lane.`,
       );
-    } else if ([3, 5, 6, 7, 9, 10, 11, 12].includes(currentPhase().number)) {
+    } else if ([3, 5, 6, 7, 9, 10, 11, 12, 13].includes(currentPhase().number)) {
       setStatus(`Activation ${state.activations}: both adjacent belts reversed. All three pips lit.`);
     } else {
       setStatus(`Activation ${state.activations}: the idle conveyor reversed direction.`);
@@ -599,6 +646,8 @@ function beginActivation() {
             ? `Pantograph activated (${state.activations}). Read the glowing cracks and watch for falling resin.`
             : currentPhase().number === 12
               ? `Pantograph activated (${state.activations}). Track the node and time the third-activation reversal.`
+            : currentPhase().number === 13
+              ? `Pantograph activated (${state.activations}). Trace an open edge; both belts reverse on activation three.`
             : currentPhase().number === 8
               ? `Short burst ${state.activations}. Trace one corridor segment, then release at the corner.`
               : `Pantograph activated (${state.activations}). Trace the miniature line.`,
@@ -694,6 +743,59 @@ function updateResinDrips() {
     }
   }
   state.resinDrips = activeDrops;
+}
+
+function updateCrustedBlocks() {
+  if (currentPhase().number !== 13 || !state.tutorialLocked || state.won || state.lost) return;
+
+  const now = performance.now();
+  if (!state.nextDripAt) state.nextDripAt = now + CRUSTED_FIRST_DRIP_MS;
+  if (now >= state.nextDripAt) {
+    const lane = state.nextDripLane;
+    const target = CRUSTED_PERIMETER[lane];
+    state.resinDrips.push({
+      lane,
+      x: target.x,
+      y: 205,
+      targetY: target.y,
+      startedAt: now,
+      falling: false,
+    });
+    state.nextDripLane = (lane + 1) % CRUSTED_PERIMETER.length;
+    state.nextDripAt = now + CRUSTED_DRIP_INTERVAL_MS;
+    setStatus(`The crack above the ${target.edge} sill is glowing. A drip is coming next.`);
+  }
+
+  const previousBlockCount = state.resinBlocks.length;
+  const fallingDrips = [];
+  for (const drip of state.resinDrips) {
+    const elapsed = now - drip.startedAt;
+    drip.falling = elapsed >= CRUSTED_DRIP_WARNING_MS;
+    drip.y = drip.falling
+      ? 205 + ((elapsed - CRUSTED_DRIP_WARNING_MS) / 1000) * CRUSTED_DRIP_SPEED
+      : 205;
+    if (drip.y >= drip.targetY) {
+      state.resinBlocks.push({
+        x: drip.x,
+        y: drip.targetY,
+        radius: CRUSTED_BLOCK_RADIUS,
+        thawsAt: now + CRUSTED_BLOCK_DURATION_MS,
+      });
+      state.resinBlocksCreated += 1;
+      state.previousSample = null;
+      state.traceBreak = true;
+      setStatus("A drip hardened on the sill. Route around the amber block until it thaws.");
+    } else {
+      fallingDrips.push(drip);
+    }
+  }
+  state.resinDrips = fallingDrips;
+  state.resinBlocks = state.resinBlocks.filter((block) => block.thawsAt > now);
+
+  if (state.resinBlocks.length < previousBlockCount) {
+    setStatus("An amber block thawed. That perimeter edge is clear again.");
+  }
+  if (phaseComplete()) finishPhase();
 }
 
 function updateTension() {
@@ -889,12 +991,18 @@ function finishPhase() {
       "You read the glowing crack warnings, traced all three blueprint segments, and kept the stylus clear of the falling amber resin.";
     dialogInstructions.innerHTML =
       "<li>Continue to Belt Tax and protect the moving blueprint node.</li><li>Replay Phase 11 to practice the resin timing.</li>";
-  } else {
+  } else if (phase.number === 12) {
     dialogTitle.textContent = "Node integrity preserved";
     dialogCopy.textContent =
       "You reversed the conveyor at the right moment, protected the blueprint node, and traced every wall segment.";
     dialogInstructions.innerHTML =
-      "<li>All twelve calibration phases are complete.</li><li>Replay Phase 12 to practice the belt timing.</li>";
+      "<li>Continue to Crusted Sill and route around hardened resin.</li><li>Replay Phase 12 to practice the belt timing.</li>";
+  } else {
+    dialogTitle.textContent = "Crusted sill cleared";
+    dialogCopy.textContent =
+      "You traced the wall perimeter around temporary amber crusts, waited for them to thaw, and kept the conveyor reversals on their three-activation beat.";
+    dialogInstructions.innerHTML =
+      "<li>All thirteen calibration phases are complete.</li><li>Replay Phase 13 to practice routing around the crusted sill.</li>";
   }
   dialogAction.textContent = phase.number < PHASES.length
     ? `Continue to Phase ${phase.number + 1}`
@@ -913,6 +1021,8 @@ function showTutorial() {
   state.beltReversed = false;
   state.activationPips = 0;
   state.resinDrips = [];
+  state.resinBlocks = [];
+  state.resinBlocksCreated = 0;
   state.nextDripAt = 0;
   state.nextDripLane = 0;
   state.integrity = 100;
@@ -1005,6 +1115,11 @@ function showTutorial() {
       "Trace the three-segment blueprint while a short conveyor carries its node toward a slow resin lane. The node takes damage when a drip reaches it.";
     dialogInstructions.innerHTML =
       "<li>Watch the node ride toward the glowing lane and keep an eye on its integrity meter.</li><li>Time your third activation to reverse the belt and pull the node away from danger.</li><li>Trace every wall segment and keep integrity above zero; both adjacent belts reverse every third activation.</li>";
+  } else if (phase.number === 13) {
+    dialogCopy.textContent =
+      "Trace the closed wall perimeter while slow drips harden into temporary amber blocks. Work on open edges, then return to blocked segments after the crust thaws.";
+    dialogInstructions.innerHTML =
+      "<li>Glowing ceiling cracks telegraph each drip before it falls onto the wall sill.</li><li>A hardened block briefly rejects stylus tracing; continue on clear edges and return when it thaws.</li><li>Both adjacent conveyors reverse strictly on every third activation.</li>";
   } else if (phase.number === 8) {
     dialogCopy.textContent =
       "Follow the tight projected corridor one short activation burst at a time. Release at every corner before starting the next segment.";
@@ -1083,6 +1198,7 @@ function lockTutorial() {
     state.nextDripAt = performance.now() + BELT_TAX_DRIP_FIRST_DELAY_MS;
     state.lastBeltNodeUpdateAt = performance.now();
   }
+  if (phase.number === 13) state.nextDripAt = performance.now() + CRUSTED_FIRST_DRIP_MS;
   setStatus(
     phase.number === 1
       ? "Tutorial locked. Trace the straight blueprint line onto the wall."
@@ -1106,7 +1222,9 @@ function lockTutorial() {
                         ? "Zone A active. Trace the upper seal; switch to Zone B at the hub. Belts reverse every third activation."
                         : phase.number === 11
                           ? "Read the glowing cracks; wait for a drip to pass before tracing that lane."
-                          : "Watch the node approach the glowing drip lane; reverse the belt on activation three.",
+                          : phase.number === 12
+                            ? "Watch the node approach the glowing drip lane; reverse the belt on activation three."
+                            : "Trace open wall edges around temporary resin crusts; every third activation reverses both belts.",
   );
 }
 
@@ -1360,6 +1478,8 @@ function drawBlueprint() {
                       ? "THREE SEGMENTS · WATCH THE GLOWING CRACKS"
                     : phase.number === 12
                       ? "TRACE ALL SEGMENTS · PROTECT THE MOVING NODE"
+                    : phase.number === 13
+                      ? "CLOSED WALL PERIMETER · ROUTE AROUND TEMPORARY CRUSTS"
                   : phase.number === 8
                     ? "SHORT BURSTS · STOP AT EACH CORNER"
                     : `CHECKPOINTS ${state.checkpointIndex}/6 · RECOVER WALL OVERSHOOTS`,
@@ -1372,6 +1492,61 @@ function drawBlueprint() {
 
 function drawResinTelegraphs() {
   const phase = currentPhase();
+  if (phase.number === 13) {
+    const warningDrip = state.resinDrips.find((drip) => !drip.falling);
+    const warningLane = warningDrip ? warningDrip.lane : -1;
+    context.save();
+    for (let lane = 0; lane < CRUSTED_PERIMETER.length; lane += 1) {
+      const target = CRUSTED_PERIMETER[lane];
+      const isWarning = lane === warningLane;
+      const glow = context.createLinearGradient(target.x, 184, target.x, target.y);
+      glow.addColorStop(0, isWarning ? "rgba(255, 180, 70, 0.16)" : "rgba(255, 180, 70, 0.025)");
+      glow.addColorStop(1, isWarning ? "rgba(255, 180, 70, 0.08)" : "rgba(255, 180, 70, 0.02)");
+      context.fillStyle = glow;
+      context.fillRect(target.x - 14, 184, 28, target.y - 184);
+
+      context.strokeStyle = isWarning
+        ? "rgba(255, 194, 91, 0.95)"
+        : "rgba(223, 166, 91, 0.5)";
+      context.shadowColor = isWarning ? "rgba(255, 171, 56, 0.7)" : "transparent";
+      context.shadowBlur = isWarning ? 12 : 0;
+      context.lineWidth = 2;
+      context.beginPath();
+      context.moveTo(target.x - 13, 133);
+      context.lineTo(target.x - 6, 141);
+      context.lineTo(target.x - 10, 149);
+      context.lineTo(target.x + 2, 156);
+      context.lineTo(target.x - 1, 164);
+      context.lineTo(target.x + 12, 174);
+      context.stroke();
+    }
+
+    for (const drip of state.resinDrips) {
+      context.strokeStyle = "rgba(255, 195, 91, 0.46)";
+      context.lineWidth = drip.falling ? 6 : 2;
+      context.beginPath();
+      context.moveTo(drip.x, 190);
+      context.lineTo(drip.x, drip.y - 8);
+      context.stroke();
+      context.fillStyle = "#ffc65c";
+      context.shadowColor = "#ffae3d";
+      context.shadowBlur = drip.falling ? 18 : 10;
+      context.beginPath();
+      context.ellipse(
+        drip.x,
+        drip.y,
+        drip.falling ? 8 : 5,
+        drip.falling ? 13 : 7,
+        0,
+        0,
+        Math.PI * 2,
+      );
+      context.fill();
+    }
+    context.restore();
+    label("GLOWING CRACKS TELEGRAPH TEMPORARY WALL CRUSTS", 682, 192, "#edc27c", 10);
+    return;
+  }
   if (phase.number === 12) {
     const x = BELT_TAX_DRIP_X;
     const warningDrip = state.resinDrips.find((drip) => !drip.falling);
@@ -1676,6 +1851,8 @@ function drawWall() {
                         ? "ACTIVE RESIN DRIPS · KEEP THE STYLUS CLEAR"
                         : phase.number === 12
                           ? `BLUEPRINT NODE · INTEGRITY ${state.integrity}%`
+                            : phase.number === 13
+                              ? "TEMPORARY AMBER CRUST · OPEN EDGES REMAIN TRACEABLE"
                     : phase.number === 8
                       ? "NARROW CORRIDOR · RELEASE AT EACH CORNER"
                       : `CHECKPOINTS ${state.checkpointIndex}/6 · TENSION ${Math.round(state.tension)}%`,
@@ -1722,6 +1899,39 @@ function drawWall() {
       state.integrity > 50 ? "#f3bd61" : "#ff6258",
       8,
     );
+  }
+  if (phase.number === 13) {
+    const now = performance.now();
+    for (const block of state.resinBlocks) {
+      const secondsLeft = Math.ceil(Math.max(0, block.thawsAt - now) / 1000);
+      context.save();
+      context.shadowColor = "rgba(255, 156, 38, 0.85)";
+      context.shadowBlur = 18;
+      const crust = context.createRadialGradient(
+        block.x - 8,
+        block.y - 9,
+        2,
+        block.x,
+        block.y,
+        block.radius,
+      );
+      crust.addColorStop(0, "#ffe19a");
+      crust.addColorStop(0.45, "#e99734");
+      crust.addColorStop(1, "#815018");
+      context.fillStyle = crust;
+      context.strokeStyle = "#ffd07a";
+      context.lineWidth = 2;
+      context.beginPath();
+      context.ellipse(block.x, block.y, block.radius, block.radius * 0.72, 0, 0, Math.PI * 2);
+      context.fill();
+      context.stroke();
+      context.shadowBlur = 0;
+      context.fillStyle = "#36220e";
+      context.font = '700 10px "DM Mono", Consolas, monospace';
+      context.textAlign = "center";
+      context.fillText(`${secondsLeft}s`, block.x, block.y + 4);
+      context.restore();
+    }
   }
 }
 
@@ -1907,7 +2117,7 @@ function drawActivationPips() {
 
 function drawConveyor() {
   const direction = state.beltReversed ? -1 : 1;
-  if ([3, 5, 6, 7, 8, 9, 10, 11, 12].includes(currentPhase().number)) {
+  if ([3, 5, 6, 7, 8, 9, 10, 11, 12, 13].includes(currentPhase().number)) {
     drawActivationPips();
     drawBelt(680, 572, 210, direction, `BELT A · ${direction > 0 ? "→" : "←"}`);
     drawBelt(912, 572, 210, -direction, `BELT B · ${direction > 0 ? "←" : "→"}`);
@@ -1962,7 +2172,9 @@ function drawHud() {
                             ? "TRACE THE VAULT SEAL"
                             : phase.number === 11
                               ? "DODGE THE FIRST DRIPS"
-                              : "PROTECT THE BLUEPRINT NODE",
+                              : phase.number === 12
+                                ? "PROTECT THE BLUEPRINT NODE"
+                                : "ROUTE AROUND TEMPORARY CRUSTS",
     72,
     99,
   );
@@ -2046,7 +2258,9 @@ function drawHud() {
                             ? "Trace both scale zones · switch at the hub · no active drips · paired belts flip every 3"
                             : phase.number === 11
                               ? "Read the crack glow · dodge falling resin while tracing · paired belts flip every 3"
-                              : "Protect the moving node · reverse at activation 3 · keep integrity above zero",
+                              : phase.number === 12
+                                ? "Protect the moving node · reverse at activation 3 · keep integrity above zero"
+                                : "Route around hardened wall resin until it thaws · paired belts flip every 3",
     72,
     642,
   );
@@ -2057,6 +2271,7 @@ function render() {
   updateTension();
   updateBeltTaxNode();
   updateResinDrips();
+  updateCrustedBlocks();
   drawBackground();
   drawBlueprint();
   drawWall();
