@@ -164,6 +164,26 @@ const PHASES = [
     checkpointRadius: 11,
     completionThreshold: 0.88,
   },
+  {
+    number: 10,
+    name: "Vault Seal",
+    inputPath: [
+      { x: 350, y: 360 },
+      { x: 350, y: 300 },
+      { x: 385, y: 340 },
+      { x: 305, y: 325 },
+      { x: 350, y: 360 },
+      { x: 350, y: 420 },
+      { x: 315, y: 380 },
+      { x: 395, y: 395 },
+      { x: 350, y: 360 },
+    ],
+    scaleZoneSequence: [0, 0, 0, 0, 1, 1, 1, 1],
+    wallCrossing: { x: 860, y: 360 },
+    inputTolerance: 12,
+    wallTolerance: 24,
+    completionThreshold: 0.88,
+  },
 ];
 
 const state = {
@@ -214,14 +234,14 @@ function currentInputPath() {
 }
 
 function currentScale() {
-  return [3, 7].includes(currentPhase().number)
+  return [3, 7, 10].includes(currentPhase().number)
     ? SCALE_MULTIPLIERS[state.scaleIndex]
     : SCALE;
 }
 
 function currentPivot(scale = currentScale()) {
   const phase = currentPhase();
-  if (phase.number === 7) {
+  if ([7, 10].includes(phase.number)) {
     const crossing = phase.inputPath[0];
     return {
       x: (phase.wallCrossing.x + scale * crossing.x) / (1 + scale),
@@ -288,14 +308,14 @@ function nearestPathSegment(point) {
       phase.nodeSequence[nearest.segment] !== state.activeNode;
     const previousSegment = state.previousSample ? state.previousSample.segment : null;
     const tiedTracePrefersCandidate =
-      phase.number === 7 &&
+      [7, 10].includes(phase.number) &&
       nearest &&
       Math.abs(distance - nearest.distance) < 0.001 &&
       previousSegment !== null &&
       Math.abs(index - previousSegment) === 1 &&
       Math.abs(nearest.segment - previousSegment) !== 1;
     const tiedZonePrefersCandidate =
-      phase.number === 7 &&
+      [7, 10].includes(phase.number) &&
       nearest &&
       Math.abs(distance - nearest.distance) < 0.001 &&
       phase.scaleZoneSequence[index] === state.scaleIndex &&
@@ -316,7 +336,7 @@ function nearestPathSegment(point) {
 
 function progress() {
   let covered = 0;
-  if (currentPhase().number === 7) {
+  if ([7, 10].includes(currentPhase().number)) {
     for (let index = 0; index < currentPhase().scaleZoneSequence.length; index += 1) {
       const zone = currentPhase().scaleZoneSequence[index];
       for (const sample of state.coverageByScale[zone][index]) covered += sample;
@@ -344,7 +364,7 @@ function phaseComplete() {
       state.coverage.every((segment) => segmentProgress(segment) >= phase.completionThreshold)
     );
   }
-  if (phase.number === 7) {
+  if ([7, 10].includes(phase.number)) {
     return phase.scaleZoneSequence.every((zone, index) =>
       segmentProgress(state.coverageByScale[zone][index]) >= phase.completionThreshold,
     );
@@ -395,11 +415,13 @@ function samplePointer() {
     return;
   }
 
-  if (phase.number === 7 && phase.scaleZoneSequence[nearest.segment] !== state.scaleIndex) {
+  if ([7, 10].includes(phase.number) && phase.scaleZoneSequence[nearest.segment] !== state.scaleIndex) {
     state.previousSample = null;
     state.traceBreak = true;
     setStatus(
-      `Switch to Zone ${phase.scaleZoneSequence[nearest.segment] === 0 ? "A" : "B"} to trace this loop.`,
+      phase.number === 10
+        ? `Switch to Zone ${phase.scaleZoneSequence[nearest.segment] === 0 ? "A" : "B"} to trace this seal arm.`
+        : `Switch to Zone ${phase.scaleZoneSequence[nearest.segment] === 0 ? "A" : "B"} to trace this loop.`,
     );
     return;
   }
@@ -464,7 +486,7 @@ function samplePointer() {
     setCoverage(nearest.segment, 1, nearest.t);
   }
   state.previousSample = { segment: nearest.segment, t: nearest.t };
-  if (phase.number === 7) {
+  if ([7, 10].includes(phase.number)) {
     state.lastCoveredSegment = nearest.segment;
     state.lastCoveredIndex = clamp(
       Math.round(nearest.t * (COVERAGE_SAMPLES - 1)),
@@ -500,7 +522,7 @@ function beginActivation() {
     if (currentPhase().number === 8) shiftBlueprintCarrier();
     if (currentPhase().number === 8) {
       setStatus(`Activation ${state.activations}: both belts reversed and the blueprint carrier shifted gently.`);
-    } else if ([3, 5, 6, 7, 9].includes(currentPhase().number)) {
+    } else if ([3, 5, 6, 7, 9, 10].includes(currentPhase().number)) {
       setStatus(`Activation ${state.activations}: both adjacent belts reversed. All three pips lit.`);
     } else {
       setStatus(`Activation ${state.activations}: the idle conveyor reversed direction.`);
@@ -509,6 +531,8 @@ function beginActivation() {
     setStatus(
       currentPhase().number === 7
         ? `Pantograph activated (${state.activations}). Keep a steady pace through the loops.`
+        : currentPhase().number === 10
+          ? `Pantograph activated (${state.activations}). Trace the star seal; switch zones at the hub.`
         : currentPhase().number === 8
           ? `Short burst ${state.activations}. Trace one corridor segment, then release at the corner.`
           : `Pantograph activated (${state.activations}). Trace the miniature line.`,
@@ -671,12 +695,18 @@ function finishPhase() {
       "You stepped through every narrow corridor corner with short bursts and adapted to the shifting blueprint carrier.";
     dialogInstructions.innerHTML =
       "<li>Continue to Stepped Arc for the checkpoint and tension challenge.</li><li>Or replay Phase 8 to practice the narrow-throat trace again.</li>";
-  } else {
+  } else if (phase.number === 9) {
     dialogTitle.textContent = "Stepped Arc stabilized";
     dialogCopy.textContent =
       "You recovered wall overshoots, completed each checkpoint, and kept linkage tension below its limit.";
     dialogInstructions.innerHTML =
-      "<li>All nine phases are complete.</li><li>Replay Phase 9 to practice the staircase again.</li>";
+      "<li>Continue to Vault Seal for the final calibration.</li><li>Or replay Phase 9 to practice the staircase again.</li>";
+  } else {
+    dialogTitle.textContent = "Vault Seal calibrated";
+    dialogCopy.textContent =
+      "You traced the star-like seal across both scale ratios, kept control through the hub handoff, and reversed both conveyors on the three-activation beat.";
+    dialogInstructions.innerHTML =
+      "<li>All ten calibration phases are complete.</li><li>Replay Phase 10 to master the Vault Seal again.</li>";
   }
   dialogAction.textContent = phase.number < PHASES.length
     ? `Continue to Phase ${phase.number + 1}`
@@ -714,7 +744,7 @@ function showTutorial() {
   state.pointer = { ...phase.inputPath[0] };
   const freshCoverage = () =>
     phase.inputPath.slice(1).map(() => new Uint8Array(COVERAGE_SAMPLES));
-  if ([3, 7].includes(phase.number)) {
+  if ([3, 7, 10].includes(phase.number)) {
     state.coverageByScale = SCALE_MULTIPLIERS.map(() => freshCoverage());
     state.traceByScale = SCALE_MULTIPLIERS.map(() => []);
     state.coverage = state.coverageByScale[state.scaleIndex];
@@ -727,8 +757,9 @@ function showTutorial() {
   }
   state.traceBreak = false;
   document.title = `Amber Pantograph — ${phase.name}`;
-  phaseTag.textContent = `PHASE 0${phase.number} · ${phase.name.toUpperCase()}`;
-  dialogEyebrow.textContent = `PHASE 0${phase.number} · CALIBRATION`;
+  const phaseLabel = String(phase.number).padStart(2, "0");
+  phaseTag.textContent = `PHASE ${phaseLabel} · ${phase.name.toUpperCase()}`;
+  dialogEyebrow.textContent = `PHASE ${phaseLabel} · CALIBRATION`;
   dialogTitle.textContent = phase.name;
   if (phase.number === 1) {
     dialogCopy.textContent =
@@ -765,6 +796,11 @@ function showTutorial() {
       "Trace the closed figure-eight across two pantograph scaling zones. Keep moving while the stylus is active: pauses let the wall progress harden away.";
     dialogInstructions.innerHTML =
       "<li><strong>Trace:</strong> drag with the mouse or hold Space and use the arrows to follow the figure-eight.</li><li><strong>Zones:</strong> trace the upper loop in Zone A at 1.5×, then press T at the crossing for Zone B at 2.5×.</li><li>Keep a steady pace; pauses during an active trace let wall progress decay. Both side conveyors reverse every third activation.</li>";
+  } else if (phase.number === 10) {
+    dialogCopy.textContent =
+      "Complete the star-like Vault Seal by tracing its upper and lower arms at different scale ratios. Switch zones at the shared hub; both adjacent conveyors reverse every third activation.";
+    dialogInstructions.innerHTML =
+      "<li><strong>Zones:</strong> trace the upper seal in Zone A at 1.5×, then press T at the hub to switch to Zone B at 2.5×.</li><li><strong>Trace:</strong> drag the complete path or hold Space and use the arrows; each segment accepts only its assigned zone.</li><li>No resin drips are active. Both adjacent conveyors reverse every third activation.</li>";
   } else if (phase.number === 8) {
     dialogCopy.textContent =
       "Follow the tight projected corridor one short activation burst at a time. Release at every corner before starting the next segment.";
@@ -776,7 +812,7 @@ function showTutorial() {
     dialogInstructions.innerHTML =
       "<li>Checkpoints must be reached in order; the tension meter drains while the stylus is back in the corridor.</li><li>Hold an activation away from the path too long and tension maxes out, ending the phase.</li><li>Both adjacent conveyors alternate direction every third activation.</li>";
   }
-  scaleToggle.hidden = ![3, 7].includes(phase.number);
+  scaleToggle.hidden = ![3, 7, 10].includes(phase.number);
   nodeToggle.hidden = phase.number !== 6;
   updateScaleControl();
   updateNodeControl();
@@ -787,7 +823,7 @@ function showTutorial() {
 
 function updateScaleControl() {
   const multiplier = currentScale();
-  if (currentPhase().number === 7) {
+  if ([7, 10].includes(currentPhase().number)) {
     const zoneName = state.scaleIndex === 0 ? "A" : "B";
     scaleToggle.textContent = `Zone ${zoneName} · ${multiplier.toFixed(1)}× · T to swap`;
     scaleToggle.setAttribute("aria-label", `Zone ${zoneName} active at ${multiplier.toFixed(1)} times. Activate to switch zones.`);
@@ -799,7 +835,7 @@ function updateScaleControl() {
 
 function toggleScale() {
   const phase = currentPhase();
-  if (![3, 7].includes(phase.number) || state.won) return;
+  if (![3, 7, 10].includes(phase.number) || state.won) return;
   state.scaleIndex = (state.scaleIndex + 1) % SCALE_MULTIPLIERS.length;
   state.scaleChanged = true;
   state.coverage = state.coverageByScale[state.scaleIndex];
@@ -811,6 +847,8 @@ function toggleScale() {
   setStatus(
     phase.number === 7
       ? `Zone ${state.scaleIndex === 0 ? "A" : "B"} active at ${currentScale().toFixed(1)}×. Keep tracing steadily.`
+      : phase.number === 10
+        ? `Zone ${state.scaleIndex === 0 ? "A" : "B"} active at ${currentScale().toFixed(1)}×. Continue the seal trace.`
       : `Scale set to ${currentScale().toFixed(1)}×. Keep the wall stylus inside the cavern bounds.`,
   );
   if (state.active) samplePointer();
@@ -853,7 +891,9 @@ function lockTutorial() {
                   ? "Zone A active. Keep tracing steadily and press T at the crossing to switch scaling zones."
                   : phase.number === 8
                     ? "Trace one narrow corridor segment per activation; release at each corner."
-                    : "Follow the checkpoints; return to the wall corridor to bleed off tension.",
+                    : phase.number === 9
+                      ? "Follow the checkpoints; return to the wall corridor to bleed off tension."
+                      : "Zone A active. Trace the upper seal; switch to Zone B at the hub. Belts reverse every third activation.",
   );
 }
 
@@ -1035,7 +1075,7 @@ function drawBlueprint() {
   context.lineJoin = "round";
   context.strokeStyle = "rgba(136, 213, 229, 0.78)";
   context.lineWidth = 4;
-  if (phase.number === 7) {
+  if ([7, 10].includes(phase.number)) {
     for (let index = 0; index < phase.scaleZoneSequence.length; index += 1) {
       context.strokeStyle = phase.scaleZoneSequence[index] === 0
         ? "rgba(136, 213, 229, 0.9)"
@@ -1094,6 +1134,8 @@ function drawBlueprint() {
                 ? "NODE A/B SWITCH AT EACH OFFSET BEND"
                 : phase.number === 7
                   ? "ZONE A: UPPER · ZONE B: LOWER · SWAP AT CROSSING"
+                  : phase.number === 10
+                    ? "VAULT SEAL · TRACE UPPER THEN LOWER ARMS · SWAP AT HUB"
                   : phase.number === 8
                     ? "SHORT BURSTS · STOP AT EACH CORNER"
                     : `CHECKPOINTS ${state.checkpointIndex}/6 · RECOVER WALL OVERSHOOTS`,
@@ -1167,7 +1209,7 @@ function drawWall() {
   const phase = currentPhase();
   const pivot = currentPivot();
   const path = currentInputPath().map((point) => project(point, currentScale(), pivot));
-  const wallPaths = phase.number === 7
+  const wallPaths = [7, 10].includes(phase.number)
     ? [
         phase.inputPath.slice(0, 5).map((point) =>
           project(point, SCALE_MULTIPLIERS[0], currentPivot(SCALE_MULTIPLIERS[0])),
@@ -1241,7 +1283,7 @@ function drawWall() {
     context.stroke();
   } else {
     wallPaths.forEach((wallPath, index) => {
-      context.strokeStyle = phase.number === 7
+      context.strokeStyle = [7, 10].includes(phase.number)
         ? index === 0 ? "rgba(136, 213, 229, 0.12)" : "rgba(255, 191, 88, 0.12)"
         : phase.number === 9 && state.overshooting
           ? "rgba(255, 94, 82, 0.18)"
@@ -1250,7 +1292,7 @@ function drawWall() {
       drawPolyline(wallPath);
       context.stroke();
       context.setLineDash([8, 9]);
-      context.strokeStyle = phase.number === 7
+      context.strokeStyle = [7, 10].includes(phase.number)
         ? index === 0 ? "rgba(136, 213, 229, 0.68)" : "rgba(255, 191, 88, 0.68)"
         : phase.number === 9 && state.overshooting
           ? "rgba(255, 94, 82, 0.92)"
@@ -1306,6 +1348,8 @@ function drawWall() {
                   ? `OFFSET TRACE · NODE ${state.activeNode === 0 ? "A" : "B"} ACTIVE`
                   : phase.number === 7
                     ? "TWIN LOOPS · ZONE A 1.5× · ZONE B 2.5×"
+                    : phase.number === 10
+                      ? "VAULT SEAL · ZONE A 1.5× · ZONE B 2.5× · NO ACTIVE DRIPS"
                     : phase.number === 8
                       ? "NARROW CORRIDOR · RELEASE AT EACH CORNER"
                       : `CHECKPOINTS ${state.checkpointIndex}/6 · TENSION ${Math.round(state.tension)}%`,
@@ -1315,15 +1359,15 @@ function drawWall() {
     11,
   );
 
-  const traces = phase.number === 7 ? state.traceByScale : [state.trace];
+  const traces = [7, 10].includes(phase.number) ? state.traceByScale : [state.trace];
   traces.forEach((trace, traceIndex) => {
     if (trace.length === 0) return;
     context.save();
     context.lineCap = "round";
     context.lineJoin = "round";
-    context.shadowColor = phase.number === 7 && traceIndex === 1 ? "#96e2e8" : "#ffbd4d";
+    context.shadowColor = [7, 10].includes(phase.number) && traceIndex === 1 ? "#96e2e8" : "#ffbd4d";
     context.shadowBlur = 17;
-    context.strokeStyle = phase.number === 7 && traceIndex === 1 ? "#96e2e8" : "#ffbf58";
+    context.strokeStyle = [7, 10].includes(phase.number) && traceIndex === 1 ? "#96e2e8" : "#ffbf58";
     context.lineWidth = 8;
     context.beginPath();
     context.moveTo(trace[0].x, trace[0].y);
@@ -1402,7 +1446,7 @@ function drawLinkage() {
     ? "#e1a8ff"
     : phase.number === 9 && state.overshooting
       ? "#ff6258"
-    : phase.number === 7 && state.scaleIndex === 1
+    : [7, 10].includes(phase.number) && state.scaleIndex === 1
       ? "#ffbf58"
       : "#96e2e8";
   node(state.pointer.x, state.pointer.y, pointerColor, state.active ? 12 : 10);
@@ -1420,7 +1464,7 @@ function drawLinkage() {
       state.activeNode === 0 ? "#96e2e8" : "#e1a8ff",
       10,
     );
-  } else if (phase.number === 7) {
+  } else if ([7, 10].includes(phase.number)) {
     label(
       `ZONE ${state.scaleIndex === 0 ? "A" : "B"}`,
       state.pointer.x + 15,
@@ -1438,10 +1482,10 @@ function drawLinkage() {
           ? "DRIFTING PIVOT"
           : phase.number === 6
             ? "FOSSILIZED PIVOT"
-            : phase.number === 7
+            : [7, 10].includes(phase.number)
               ? `ZONE ${state.scaleIndex === 0 ? "A" : "B"} PIVOT`
-              : phase.number === 9
-                ? "TENSION LINKAGE"
+            : phase.number === 9
+              ? "TENSION LINKAGE"
               : "FIXED PIVOT",
     pivot.x - 43,
     pivot.y + 45,
@@ -1451,7 +1495,7 @@ function drawLinkage() {
   label(
     phase.number === 6
       ? `NODE ${state.activeNode === 0 ? "A" : "B"} ACTIVE · N TO SWAP`
-      : phase.number === 7
+      : [7, 10].includes(phase.number)
         ? `ZONE ${state.scaleIndex === 0 ? "A" : "B"} · ${currentScale().toFixed(1)}× · T TO SWAP`
         : phase.number === 9
           ? `TENSION ${Math.round(state.tension)}% · RECOVER OVERSHOOTS`
@@ -1527,7 +1571,7 @@ function drawActivationPips() {
 
 function drawConveyor() {
   const direction = state.beltReversed ? -1 : 1;
-  if ([3, 5, 6, 7, 8, 9].includes(currentPhase().number)) {
+  if ([3, 5, 6, 7, 8, 9, 10].includes(currentPhase().number)) {
     drawActivationPips();
     drawBelt(680, 572, 210, direction, `BELT A · ${direction > 0 ? "→" : "←"}`);
     drawBelt(912, 572, 210, -direction, `BELT B · ${direction > 0 ? "←" : "→"}`);
@@ -1548,7 +1592,7 @@ function drawHud() {
   context.roundRect(54, 40, 336, 80, 10);
   context.fill();
   const phase = currentPhase();
-  label(`PHASE 0${phase.number} / ${phase.name.toUpperCase()}`, 72, 68, "#f4bd61", 12);
+  label(`PHASE ${String(phase.number).padStart(2, "0")} / ${phase.name.toUpperCase()}`, 72, 68, "#f4bd61", 12);
   context.fillStyle = "#f4eee2";
   context.font = '700 22px "Manrope", "Segoe UI", sans-serif';
   context.fillText(
@@ -1572,7 +1616,9 @@ function drawHud() {
                       ? "TRACE TWIN LOOPS"
                       : phase.number === 8
                         ? "STEP THROUGH THE THROAT"
-                        : "TRACE THE STEPPED ARC",
+                        : phase.number === 9
+                          ? "TRACE THE STEPPED ARC"
+                          : "TRACE THE VAULT SEAL",
     72,
     99,
   );
@@ -1590,7 +1636,7 @@ function drawHud() {
 
   const next = 3 - (state.activations % 3 || 0);
   label(
-    phase.number === 3
+    [3, 10].includes(phase.number)
       ? `RATIO ${currentScale().toFixed(1)}× · PRESS T TO TOGGLE`
       : state.tutorialLocked
         ? `ACTIVATIONS ${state.activations} · BELT FLIP IN ${next}`
@@ -1637,8 +1683,10 @@ function drawHud() {
                   : phase.number === 7
                     ? "Trace steadily; press T at the crossing to swap zones · progress decays during pauses"
                     : phase.number === 8
-                      ? "One short activation per segment · release at corners · carriers shift every third"
-                      : "Recover overshoots before tension maxes · clear checkpoints in order · flips every 3",
+                        ? "One short activation per segment · release at corners · carriers shift every third"
+                        : phase.number === 9
+                          ? "Recover overshoots before tension maxes · clear checkpoints in order · flips every 3"
+                          : "Trace both scale zones · switch at the hub · no active drips · paired belts flip every 3",
     72,
     642,
   );
@@ -1684,7 +1732,7 @@ window.addEventListener("keydown", (event) => {
 
   if (
     event.key.toLowerCase() === "t" &&
-    [3, 7].includes(currentPhase().number) &&
+    [3, 7, 10].includes(currentPhase().number) &&
     !state.won &&
     !state.lost
   ) {
