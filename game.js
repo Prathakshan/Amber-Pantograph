@@ -77,6 +77,19 @@ const PHASES = [
     checkpointRadius: 12,
     completionThreshold: 0.88,
   },
+  {
+    number: 5,
+    name: "Resin Ghost",
+    inputPath: [
+      { x: 350, y: 300 },
+      { x: 410, y: 410 },
+      { x: 290, y: 410 },
+      { x: 350, y: 300 },
+    ],
+    inputTolerance: 16,
+    wallTolerance: 32,
+    completionThreshold: 0.9,
+  },
 ];
 
 const state = {
@@ -283,7 +296,7 @@ function beginActivation() {
 
   if (state.activations % 3 === 0) {
     state.beltReversed = !state.beltReversed;
-    if (currentPhase().number === 3) {
+    if (currentPhase().number === 3 || currentPhase().number === 5) {
       setStatus(`Activation ${state.activations}: both adjacent belts reversed. All three pips lit.`);
     } else {
       setStatus(`Activation ${state.activations}: the idle conveyor reversed direction.`);
@@ -322,12 +335,18 @@ function finishPhase() {
       "You switched scale ratios, traced both arms of the V, and kept the stylus inside the cavern bounds.";
     dialogInstructions.innerHTML =
       "<li>Continue to pivot drift for the checkpoint tracing challenge.</li><li>Or restart Phase 3 to practice the dual-ratio trace again.</li>";
-  } else {
+  } else if (phase.number === 4) {
     dialogTitle.textContent = "Pivot stabilized";
     dialogCopy.textContent =
       "You feathered the drifting pivot, matched every checkpoint in order, and unlocked the final wall stroke.";
     dialogInstructions.innerHTML =
-      "<li>All four warm-up phases are complete.</li><li>Restart Phase 4 to practice the drifting pivot again.</li>";
+      "<li>Continue to Resin Ghost for the inactive drip warning lesson.</li><li>Or restart Phase 4 to practice the drifting pivot again.</li>";
+  } else {
+    dialogTitle.textContent = "Warnings understood";
+    dialogCopy.textContent =
+      "You traced the rounded triangle, read the inactive resin warnings, and tracked the three-pip belt cycle.";
+    dialogInstructions.innerHTML =
+      "<li>All five phases are complete.</li><li>Restart Phase 5 to practice the warning-glow trace again.</li>";
   }
   dialogAction.textContent = phase.number < PHASES.length
     ? `Continue to Phase ${phase.number + 1}`
@@ -384,11 +403,16 @@ function showTutorial() {
       "Toggle between 1.5× and 2.5×, then trace both arms of the V without letting the wall stylus cross the cavern bounds.";
     dialogInstructions.innerHTML =
       "<li><strong>Scale:</strong> use the scale button or press T to switch ratios.</li><li><strong>Trace:</strong> drag both V arms at one selected ratio; Space + arrows also works.</li><li>Three activation pips fill before both adjacent belts reverse.</li>";
-  } else {
+  } else if (phase.number === 4) {
     dialogCopy.textContent =
       "Follow the shallow diagonal while the hinge drifts. Feather your input, match each checkpoint in order, then trace the final wall stroke.";
     dialogInstructions.innerHTML =
       "<li><strong>Mouse:</strong> drag slowly along the diagonal.</li><li><strong>Keyboard:</strong> hold Space and use arrows for small 2-pixel steps.</li><li>Match all three checkpoints to unlock the final stroke. Belts flip harmlessly; no drips are active.</li>";
+  } else {
+    dialogCopy.textContent =
+      "Ceiling cracks and amber glows mark where resin drips could fall, but every drip is inactive. Trace the rounded triangle and watch the three-pip belt counter.";
+    dialogInstructions.innerHTML =
+      "<li><strong>Trace:</strong> drag around the complete triangle with the mouse, or hold Space and use the arrows.</li><li>The amber warning glows are visual telegraphs only; no drips are active.</li><li>Three filled pips reverse both adjacent belts, then the cycle begins again.</li>";
   }
   scaleToggle.hidden = phase.number !== 3;
   updateScaleControl();
@@ -429,7 +453,9 @@ function lockTutorial() {
         ? "Hinge locked. Follow both L-shaped projection rays across the wall."
         : phase.number === 3
           ? "Dual ratios locked. Toggle a scale, then trace both V-shaped arms inside the wall bounds."
-          : "Pivot drifting. Match checkpoints 1, 2, and 3 in order to unlock the final wall stroke.",
+          : phase.number === 4
+            ? "Pivot drifting. Match checkpoints 1, 2, and 3 in order to unlock the final wall stroke."
+            : "Resin warnings are inactive. Watch the three pips before the harmless belts reverse.",
   );
 }
 
@@ -570,6 +596,8 @@ function drawBlueprint() {
 
   context.save();
   context.setLineDash([7, 8]);
+  context.lineCap = "round";
+  context.lineJoin = "round";
   context.strokeStyle = "rgba(136, 213, 229, 0.78)";
   context.lineWidth = 4;
   drawPolyline(path);
@@ -611,12 +639,51 @@ function drawBlueprint() {
         ? "FOLLOW BOTH L-SEGMENTS"
         : phase.number === 3
           ? "FOLLOW BOTH V-ARMS"
-          : `CHECKPOINTS ${state.checkpointIndex}/3 · FEATHER STEADILY`,
+          : phase.number === 4
+            ? `CHECKPOINTS ${state.checkpointIndex}/3 · FEATHER STEADILY`
+            : "TRACE THE ROUNDED TRIANGLE",
     74,
     496,
     "#88b9c0",
     12,
   );
+}
+
+function drawResinTelegraphs() {
+  if (currentPhase().number !== 5) return;
+
+  context.save();
+  for (const x of [710, 890, 1070]) {
+    const glow = context.createLinearGradient(x, 184, x, 523);
+    glow.addColorStop(0, "rgba(255, 180, 70, 0.02)");
+    glow.addColorStop(0.35, "rgba(255, 177, 61, 0.08)");
+    glow.addColorStop(0.78, "rgba(255, 180, 70, 0.035)");
+    glow.addColorStop(1, "rgba(255, 180, 70, 0.1)");
+    context.fillStyle = glow;
+    context.fillRect(x - 19, 184, 38, 339);
+
+    context.strokeStyle = "rgba(255, 188, 91, 0.48)";
+    context.lineWidth = 2;
+    context.beginPath();
+    context.ellipse(x, 516, 19, 5, 0, 0, Math.PI * 2);
+    context.stroke();
+
+    context.strokeStyle = "rgba(223, 166, 91, 0.78)";
+    context.shadowColor = "rgba(255, 171, 56, 0.55)";
+    context.shadowBlur = 5;
+    context.beginPath();
+    context.moveTo(x - 17, 133);
+    context.lineTo(x - 8, 141);
+    context.lineTo(x - 12, 149);
+    context.lineTo(x + 1, 156);
+    context.lineTo(x - 3, 164);
+    context.lineTo(x + 14, 174);
+    context.moveTo(x - 8, 141);
+    context.lineTo(x + 5, 137);
+    context.stroke();
+  }
+  context.restore();
+  label("CEILING CRACKS · INACTIVE DRIP ZONES", 755, 192, "#edc27c", 10);
 }
 
 function drawWall() {
@@ -646,6 +713,7 @@ function drawWall() {
   }
   context.restore();
 
+  drawResinTelegraphs();
   label("GIANT WALL", 672, 235, "#f1d49b", 15);
   if (phase.number === 3) {
     context.save();
@@ -710,9 +778,11 @@ function drawWall() {
         ? "FAINT RAYS · KEEP STYLUS INSIDE"
         : phase.number === 3
           ? "V RAYS · STAY INSIDE CAVERN BOUNDS"
-          : state.checkpointIndex === 3
-            ? "FINAL WALL STROKE UNLOCKED"
-            : `CHECKPOINTS ${state.checkpointIndex}/3 · FINAL STROKE LOCKED`,
+            : phase.number === 4
+              ? state.checkpointIndex === 3
+                ? "FINAL WALL STROKE UNLOCKED"
+                : `CHECKPOINTS ${state.checkpointIndex}/3 · FINAL STROKE LOCKED`
+              : "AMBER GLOW · DRIPS INACTIVE",
     672,
     496,
     "#d8c28f",
@@ -878,7 +948,7 @@ function drawActivationPips() {
 
 function drawConveyor() {
   const direction = state.beltReversed ? -1 : 1;
-  if (currentPhase().number === 3) {
+  if (currentPhase().number === 3 || currentPhase().number === 5) {
     drawActivationPips();
     drawBelt(680, 572, 210, direction, `BELT A · ${direction > 0 ? "→" : "←"}`);
     drawBelt(912, 572, 210, -direction, `BELT B · ${direction > 0 ? "←" : "→"}`);
@@ -911,7 +981,9 @@ function drawHud() {
           ? "TRACE THE L-SHAPE"
           : phase.number === 3
             ? "TRACE THE V-SHAPE"
-            : "MATCH CHECKPOINTS",
+            : phase.number === 4
+              ? "MATCH CHECKPOINTS"
+              : "TRACE THE TRIANGLE",
     72,
     99,
   );
@@ -955,7 +1027,9 @@ function drawHud() {
           ? "Keep the stylus inside the faint rays · trace both segments · R restarts"
           : phase.number === 3
             ? "Switch ratios, then trace both V-arms at one scale · stay inside bounds"
-            : "Feather 2 px at a time · match checkpoints in order · finish the wall stroke",
+            : phase.number === 4
+              ? "Feather 2 px at a time · match checkpoints in order · finish the wall stroke"
+              : "Read the amber warning glow · three pips cue harmless belt reversals",
     72,
     642,
   );
