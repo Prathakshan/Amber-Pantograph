@@ -160,6 +160,15 @@ const CASCADE_PATCH_SITES = [
   { edge: "outer base", x: 890, y: 456 },
   { edge: "mid left", x: 796, y: 360 },
 ];
+const INVERSION_ACTIVATION_WINDOW_MS = 2800;
+const INVERSION_STALL_DRAIN_PER_SEC = 10;
+const INVERSION_DRIP_DAMAGE = 25;
+const INVERSION_HIT_COOLDOWN_MS = 900;
+const INVERSION_FLIP_FLASH_MS = 700;
+const INVERSION_TRACKS = [
+  { label: "A", startX: 690, startY: 284, endX: 1070, endY: 324, speed: 0.36 },
+  { label: "B", startX: 1070, startY: 432, endX: 690, endY: 392, speed: 0.40 },
+];
 const PRESSURE_SCALE = 2.5;
 const PRESSURE_FIRST_DRIP_MS = 1350;
 const PRESSURE_DRIP_WARNING_MS = 650;
@@ -627,6 +636,23 @@ const PHASES = [
     wallTolerance: 22,
     completionThreshold: 0.9,
   },
+  {
+    number: 28,
+    name: "Inversion Core",
+    inputPath: [
+      { x: 340, y: 312 },
+      { x: 400, y: 334 },
+      { x: 400, y: 386 },
+      { x: 340, y: 408 },
+      { x: 280, y: 386 },
+      { x: 280, y: 334 },
+      { x: 340, y: 312 },
+    ],
+    inputTolerance: 10,
+    wallTolerance: 22,
+    checkpointRadius: 12,
+    completionThreshold: 0.9,
+  },
 ];
 
 const state = {
@@ -673,6 +699,11 @@ const state = {
   cascadeReversalGuardUntil: 0,
   lastCascadeProgressAt: 0,
   lastCascadeDrainAt: 0,
+  inversionProgress: [0.1, 0.25],
+  inversionCooldowns: [0, 0],
+  lastInversionActivationAt: 0,
+  lastInversionUpdateAt: 0,
+  inversionFlipFlashUntil: 0,
   integrity: 100,
   nodeLatched: false,
   nodeLocks: 0,
@@ -790,7 +821,7 @@ function nearestPathSegment(point) {
       phase.nodeSequence[nearest.segment] !== state.activeNode;
     const previousSegment = state.previousSample ? state.previousSample.segment : null;
     const tiedTracePrefersCandidate =
-      [7, 10, 23, 24, 26, 27].includes(phase.number) &&
+      [7, 10, 23, 24, 26, 27, 28].includes(phase.number) &&
       nearest &&
       Math.abs(distance - nearest.distance) < 0.001 &&
       previousSegment !== null &&
@@ -879,6 +910,14 @@ function phaseComplete() {
       state.activations >= 3 &&
       state.integrity > 0 &&
       state.cascadeWavesCleared >= 1 &&
+      state.coverage.every((segment) => segmentProgress(segment) >= phase.completionThreshold)
+    );
+  }
+  if (phase.number === 28) {
+    return (
+      state.activations >= 6 &&
+      state.checkpointIndex === phase.inputPath.length - 2 &&
+      state.integrity > 0 &&
       state.coverage.every((segment) => segmentProgress(segment) >= phase.completionThreshold)
     );
   }
@@ -1080,14 +1119,14 @@ function samplePointer() {
     return;
   }
 
-  if ([4, 9, 15, 19].includes(phase.number)) {
+  if ([4, 9, 15, 19, 28].includes(phase.number)) {
     const path = currentInputPath();
     const checkpointCount = phase.inputPath.length - 2;
     const checkpoint = state.checkpointIndex < checkpointCount
       ? path[state.checkpointIndex + 1]
       : null;
     if (
-      [4, 9, 19].includes(phase.number) &&
+      [4, 9, 19, 28].includes(phase.number) &&
       checkpoint &&
       Math.hypot(state.pointer.x - checkpoint.x, state.pointer.y - checkpoint.y) <= phase.checkpointRadius
     ) {
@@ -1096,10 +1135,14 @@ function samplePointer() {
         state.checkpointIndex === checkpointCount
           ? phase.number === 19
             ? "All seal checkpoints matched. The cavern seal is ready to break."
-            : "All checkpoints matched. The final wall stroke is unlocked."
+            : phase.number === 28
+              ? "All five core checkpoints locked! Finish the final segment."
+              : "All checkpoints matched. The final wall stroke is unlocked."
           : phase.number === 19
             ? `Seal checkpoint ${state.checkpointIndex}/${checkpointCount} matched. Plan the next activation before the reversal chime.`
-            : `Checkpoint ${state.checkpointIndex} matched. Feather toward checkpoint ${state.checkpointIndex + 1}.`,
+            : phase.number === 28
+              ? `Core checkpoint ${state.checkpointIndex}/${checkpointCount} locked. Keep pulsing through the inversions!`
+              : `Checkpoint ${state.checkpointIndex} matched. Feather toward checkpoint ${state.checkpointIndex + 1}.`,
       );
     }
     if (nearest.segment > state.checkpointIndex) {
@@ -1218,6 +1261,9 @@ function beginActivation() {
   state.previousSample = null;
   state.traceBreak = true;
   const reversalTriggered = registerActivation();
+  if (currentPhase().number === 28) {
+    state.lastInversionActivationAt = performance.now();
+  }
   const splitPathFed = reversalTriggered && feedSecondSplitPath();
   if (currentPhase().number === 7) {
     state.traceDecaying = false;
@@ -1271,6 +1317,11 @@ function beginActivation() {
           ? `Activation ${state.activations}: reversal beat cleared a hardened patch and stabilized the spiral (+${CASCADE_REVERSAL_INTEGRITY_GAIN}% integrity).`
           : `Activation ${state.activations}: reversal beat reversed both conveyors and centered cavern stability (+${CASCADE_REVERSAL_INTEGRITY_GAIN}% integrity).`,
       );
+    } else if (currentPhase().number === 28) {
+      state.inversionFlipFlashUntil = performance.now() + INVERSION_FLIP_FLASH_MS;
+      setStatus(
+        `Activation ${state.activations}: belts inverted! Both moving drip trajectories reversed direction.`,
+      );
     } else if ([3, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 21, 22].includes(currentPhase().number)) {
       setStatus(`Activation ${state.activations}: both adjacent belts reversed. All three pips lit.`);
     } else {
@@ -1313,6 +1364,8 @@ function beginActivation() {
               ? `Activation ${state.activations}. Micro-adjust at ${RAZOR_SCALE.toFixed(1)}× and watch the outer wall corners.`
             : currentPhase().number === 27
               ? `Activation ${state.activations}. Keep tracing the spiral; ride the third reversal to clear patches and stabilize.`
+            : currentPhase().number === 28
+              ? `Core pulse ${state.activations}. Track A & B flip on the next third-activation beat.`
             : currentPhase().number === 8
               ? `Short burst ${state.activations}. Trace one corridor segment, then release at the corner.`
               : `Pantograph activated (${state.activations}). Trace the miniature line.`,
@@ -2152,6 +2205,56 @@ function updateAmberCascade() {
   if (phaseComplete()) finishPhase();
 }
 
+function updateInversionCore() {
+  if (currentPhase().number !== 28 || !state.tutorialLocked || state.won || state.lost) return;
+
+  const now = performance.now();
+  if (!state.lastInversionUpdateAt) state.lastInversionUpdateAt = now;
+  if (!state.lastInversionActivationAt) state.lastInversionActivationAt = now;
+  const dt = clamp((now - state.lastInversionUpdateAt) / 1000, 0, 0.05);
+  state.lastInversionUpdateAt = now;
+
+  // Enforce rapid activation cadence
+  if (now - state.lastInversionActivationAt > INVERSION_ACTIVATION_WINDOW_MS) {
+    state.integrity = clamp(state.integrity - INVERSION_STALL_DRAIN_PER_SEC * dt, 0, 100);
+    if (state.integrity === 0) {
+      losePhase();
+      return;
+    }
+  }
+
+  // Advance both opposing drip trajectories coupled directly to belt direction
+  const dir = state.beltReversed ? -1 : 1;
+  const stylus = state.active ? project(state.pointer) : null;
+  for (let index = 0; index < INVERSION_TRACKS.length; index += 1) {
+    const track = INVERSION_TRACKS[index];
+    let t = state.inversionProgress[index] + dir * track.speed * dt;
+    while (t > 1) t -= 1;
+    while (t < 0) t += 1;
+    state.inversionProgress[index] = t;
+
+    const x = track.startX + (track.endX - track.startX) * t;
+    const y = track.startY + (track.endY - track.startY) * t;
+    if (
+      state.active &&
+      now >= state.inversionCooldowns[index] &&
+      Math.hypot(stylus.x - x, stylus.y - y) <= RESIN_DRIP_RADIUS + 6
+    ) {
+      state.inversionCooldowns[index] = now + INVERSION_HIT_COOLDOWN_MS;
+      state.integrity = clamp(state.integrity - INVERSION_DRIP_DAMAGE, 0, 100);
+      if (state.integrity === 0) {
+        losePhase();
+        return;
+      }
+      const remainingPips = Math.ceil(state.integrity / INVERSION_DRIP_DAMAGE);
+      setStatus(
+        `Trajectory ${track.label} hit the active stylus! ${remainingPips} hull pip${remainingPips === 1 ? "" : "s"} left.`,
+      );
+    }
+  }
+  if (phaseComplete()) finishPhase();
+}
+
 function updateCounterCurrentDrips() {
   if (currentPhase().number !== 15 || !state.tutorialLocked || state.won || state.lost) return;
 
@@ -2325,6 +2428,15 @@ function losePhase() {
       "<li>Retry Phase 27 with 100% cavern integrity and a fresh spiral blueprint.</li><li>Stalling for more than 1.8 seconds drains cavern integrity.</li><li>Every third activation clears a hardened patch, flips drift direction, and adds +10% stability.</li>";
     dialogAction.textContent = "Retry Phase 27";
     setStatus("Cavern integrity depleted during the amber cascade. Phase 27 failed.");
+  } else if (currentPhase().number === 28) {
+    dialogEyebrow.textContent = "CORE INTEGRITY LOST";
+    dialogTitle.textContent = "Inversion core destabilized";
+    dialogCopy.textContent =
+      "Either the opposing trajectories struck the active stylus or activations fell behind the rapid pulse window. Read both moving rails and every third-activation flip together.";
+    dialogInstructions.innerHTML =
+      "<li>Retry Phase 28 with four hull pips and all five checkpoints reset.</li><li>Activate at least once every 2.8 seconds to prevent stability drain.</li><li>Every third activation flips both belts AND instantly reverses both drip trajectories.</li>";
+    dialogAction.textContent = "Retry Phase 28";
+    setStatus("Inversion core integrity depleted. Phase 28 failed.");
   } else {
     dialogEyebrow.textContent = "LINKAGE OVERLOAD";
     dialogTitle.textContent = "Tension maxed out";
@@ -2571,6 +2683,12 @@ function finishPhase() {
       `You traced the spiral through staggered cascade waves, cleared hardened patches on the reversal beats, and finished with ${Math.ceil(state.integrity)}% cavern integrity remaining.`;
     dialogInstructions.innerHTML =
       "<li>Phase 27 — Amber Cascade complete.</li><li>Replay Phase 27 to master the spiral rhythm.</li>";
+  } else if (phase.number === 28) {
+    dialogTitle.textContent = "Inversion core stabilized";
+    dialogCopy.textContent =
+      `You kept up the rapid activations, read both reversing drip trajectories alongside the belt flips, and locked all five core checkpoints with ${Math.ceil(state.integrity)}% integrity remaining.`;
+    dialogInstructions.innerHTML =
+      "<li>Phase 28 — Inversion Core complete.</li><li>Replay Phase 28 to sharpen your inversion rhythm.</li>";
   }
   dialogAction.textContent = state.phaseIndex < PHASES.length - 1
     ? `Continue to Phase ${PHASES[state.phaseIndex + 1].number}`
@@ -2608,6 +2726,11 @@ function showTutorial() {
   state.cascadeReversalGuardUntil = 0;
   state.lastCascadeProgressAt = 0;
   state.lastCascadeDrainAt = 0;
+  state.inversionProgress = [0.1, 0.25];
+  state.inversionCooldowns = [0, 0];
+  state.lastInversionActivationAt = 0;
+  state.lastInversionUpdateAt = 0;
+  state.inversionFlipFlashUntil = 0;
   state.integrity = 100;
   state.nodeLatched = false;
   state.nodeLocks = 0;
@@ -2780,6 +2903,11 @@ function showTutorial() {
       "Staggered moving drips rain in waves over a spiral blueprint. Clear hardened patches fast and ride reversal beats to stay centered before cavern integrity depletes.";
     dialogInstructions.innerHTML =
       "<li><strong>Cascade waves:</strong> four staggered moving drips drift across the spiral wall; their drift flips with conveyor reversals.</li><li><strong>Hardened patches &amp; reversals:</strong> every third activation clears the oldest hardened patch, grants a brief stability shield, and restores +10% integrity.</li><li><strong>Cavern integrity:</strong> maintain steady trace progress; pausing longer than 1.8 seconds slowly drains integrity.</li>";
+  } else if (phase.number === 28) {
+    dialogCopy.textContent =
+      "Rapid activations are required to keep the core stable, making third-activation reversals hard to ignore. Read both moving drip trajectories and belt flips together to lock all five wall checkpoints.";
+    dialogInstructions.innerHTML =
+      "<li><strong>Rapid cadence:</strong> activate at least once every 2.8 seconds or core integrity drains; completing requires at least 6 activations (2 reversals).</li><li><strong>Coupled trajectories:</strong> Track A and Track B sweep in opposite directions and instantly reverse whenever the third activation flips both belts.</li><li><strong>Ordered checkpoints:</strong> lock checkpoints 1–5 on the giant wall and close the loop without losing the run.</li>";
   } else if (phase.number === 8) {
     dialogCopy.textContent =
       "Follow the tight projected corridor one short activation burst at a time. Release at every corner before starting the next segment.";
@@ -2914,6 +3042,11 @@ function lockTutorial() {
     state.lastCascadeProgressAt = now;
     state.lastCascadeDrainAt = now;
   }
+  if (phase.number === 28) {
+    const now = performance.now();
+    state.lastInversionActivationAt = now;
+    state.lastInversionUpdateAt = now;
+  }
   setStatus(
     phase.number === 1
       ? "Tutorial locked. Trace the straight blueprint line onto the wall."
@@ -2965,6 +3098,8 @@ function lockTutorial() {
                                           ? `Razor Scale · ${RAZOR_SCALE.toFixed(1)}× · micro-adjust around moving corner drips`
                                         : phase.number === 27
                                           ? "Amber Cascade · trace the spiral · ride reversal beats to clear patches & restore stability"
+                                        : phase.number === 28
+                                          ? "Inversion Core · rapid activations · read both trajectories & belt flips together"
                                           : "Trace all five checkpoints through the narrow corridor; plan around long-lived crusts and the third-activation reversal.",
   );
 }
@@ -3166,6 +3301,8 @@ function drawBlueprint() {
             ? `RAZOR SCALE · ${RAZOR_SCALE.toFixed(1)}× MICRO-ADJUSTMENT`
           : phase.number === 27
             ? "AMBER CASCADE · SPIRAL BLUEPRINT"
+          : phase.number === 28
+            ? "INVERSION CORE · RAPID PULSE CHECKPOINTS"
         : "MINIATURE BLUEPRINT",
     74,
     235,
@@ -3233,7 +3370,7 @@ function drawBlueprint() {
         context.fill();
       });
     });
-  } else if ([4, 9, 19].includes(phase.number)) {
+  } else if ([4, 9, 19, 28].includes(phase.number)) {
     path.slice(1, -1).forEach((point, index) => {
       const matched = index < state.checkpointIndex;
       context.fillStyle = matched ? "#f3bd61" : "#172522";
@@ -3362,6 +3499,18 @@ function drawBlueprint() {
       guarded ? "#83dacc" : "#edc27c",
       9,
     );
+  } else if (phase.number === 28) {
+    const now = performance.now();
+    const timeLeft = Math.max(0, (INVERSION_ACTIVATION_WINDOW_MS - (now - state.lastInversionActivationAt)) / 1000);
+    label(
+      state.tutorialLocked
+        ? `CHECKPOINTS ${state.checkpointIndex}/5 · PULSE WINDOW ${timeLeft.toFixed(1)}s · ACT ${state.activations}/6+`
+        : "ACTIVATE EVERY 2.8s · TRACK A & B FLIP WITH BELTS",
+      75,
+      462,
+      timeLeft < 0.9 && state.tutorialLocked ? "#ff8759" : "#edc27c",
+      9,
+    );
   }
   label(
     phase.number === 1
@@ -3414,6 +3563,8 @@ function drawBlueprint() {
                             ? "4.0× MICRO-TRACE · CONNECT OUTER CORNER NODES"
                           : phase.number === 27
                             ? "SPIRAL TRACE · RIDE REVERSALS TO CLEAR PATCHES"
+                          : phase.number === 28
+                            ? `CORE CHECKPOINTS ${state.checkpointIndex}/5 · RAPID ACTIVATIONS`
                       : `CHECKPOINTS ${state.checkpointIndex}/6 · RECOVER WALL OVERSHOOTS`,
     74,
     496,
@@ -3424,6 +3575,66 @@ function drawBlueprint() {
 
 function drawResinTelegraphs() {
   const phase = currentPhase();
+  if (phase.number === 28) {
+    const now = performance.now();
+    const dir = state.beltReversed ? -1 : 1;
+    const flashing = state.inversionFlipFlashUntil > now;
+    context.save();
+    for (let index = 0; index < INVERSION_TRACKS.length; index += 1) {
+      const track = INVERSION_TRACKS[index];
+      const fromX = dir > 0 ? track.startX : track.endX;
+      const fromY = dir > 0 ? track.startY : track.endY;
+      const toX = dir > 0 ? track.endX : track.startX;
+      const toY = dir > 0 ? track.endY : track.startY;
+      context.strokeStyle = flashing
+        ? "rgba(255, 224, 155, 0.98)"
+        : "rgba(255, 184, 78, 0.62)";
+      context.shadowColor = flashing ? "rgba(255, 198, 92, 0.95)" : "rgba(255, 165, 56, 0.35)";
+      context.shadowBlur = flashing ? 18 : 6;
+      context.lineWidth = flashing ? 3.5 : 2;
+      context.setLineDash([6, 6]);
+      context.beginPath();
+      context.moveTo(fromX, fromY);
+      context.lineTo(toX, toY);
+      context.stroke();
+      context.setLineDash([]);
+
+      const angle = Math.atan2(toY - fromY, toX - fromX);
+      context.fillStyle = flashing ? "#ffe6ad" : "#f3bd61";
+      context.beginPath();
+      context.moveTo(toX, toY);
+      context.lineTo(toX - Math.cos(angle - 0.5) * 11, toY - Math.sin(angle - 0.5) * 11);
+      context.lineTo(toX - Math.cos(angle + 0.5) * 11, toY - Math.sin(angle + 0.5) * 11);
+      context.closePath();
+      context.fill();
+
+      const t = state.inversionProgress[index];
+      const x = track.startX + (track.endX - track.startX) * t;
+      const y = track.startY + (track.endY - track.startY) * t;
+      const cooling = now < state.inversionCooldowns[index];
+      context.fillStyle = cooling ? "#ffe0a0" : "#ff9b3e";
+      context.shadowColor = cooling ? "#ffe0a0" : "#ff7e29";
+      context.shadowBlur = 18;
+      context.beginPath();
+      context.arc(x, y, 11, 0, Math.PI * 2);
+      context.fill();
+      context.shadowBlur = 0;
+      context.fillStyle = "#1c1509";
+      context.font = '700 10px "Manrope", "Segoe UI", sans-serif';
+      context.fillText(track.label, x - 3.5, y + 3.5);
+    }
+    context.restore();
+    label(
+      flashing
+        ? "INVERSION FLIP! BOTH TRAJECTORIES REVERSED"
+        : `TRAJECTORIES A & B · ${state.beltReversed ? "INVERTED ←/→" : "STANDARD →/←"}`,
+      695,
+      192,
+      flashing ? "#ffe6ad" : "#edc27c",
+      10,
+    );
+    return;
+  }
   if (phase.number === 27) {
     const now = performance.now();
     const driftDirection = state.beltReversed ? -1 : 1;
@@ -4586,7 +4797,7 @@ function drawWall() {
 
   for (const wallPath of wallPaths) {
     wallPath.forEach((point, index) => {
-      if ([9, 15, 19].includes(phase.number) && index > 0 && index < wallPath.length - 1) {
+      if ([9, 15, 19, 28].includes(phase.number) && index > 0 && index < wallPath.length - 1) {
         const matched = index <= state.checkpointIndex;
         context.fillStyle = matched ? "#f3bd61" : "#172522";
         context.strokeStyle = matched ? "#ffe0a0" : "#a9c9bd";
@@ -4654,11 +4865,13 @@ function drawWall() {
                                                             ? `RAZOR SCALE · ${Math.ceil(state.integrity / RAZOR_DRIP_DAMAGE)}/4 HULL PIPS · ${state.razorWavesCleared} WAVE${state.razorWavesCleared === 1 ? "" : "S"} CLEARED`
                                                           : phase.number === 27
                                                             ? `AMBER CASCADE · ${Math.ceil(state.integrity)}% INTEGRITY · ${state.cascadeWavesCleared} WAVE${state.cascadeWavesCleared === 1 ? "" : "S"} CLEARED`
+                                                          : phase.number === 28
+                                                            ? `INVERSION CORE · CP ${state.checkpointIndex}/5 · ${Math.ceil(state.integrity)}% INTEGRITY`
                     : phase.number === 8
                       ? "NARROW CORRIDOR · RELEASE AT EACH CORNER"
                       : `CHECKPOINTS ${state.checkpointIndex}/6 · TENSION ${Math.round(state.tension)}%`,
     672,
-    [21, 22, 23, 24, 26, 27].includes(phase.number) ? 514 : 496,
+    [21, 22, 23, 24, 26, 27, 28].includes(phase.number) ? 514 : 496,
     "#d8c28f",
     11,
   );
@@ -4902,6 +5115,8 @@ function drawLinkage() {
                     ? `RAZOR SCALE · FIXED ${currentScale().toFixed(1)}×`
                   : phase.number === 27
                     ? `CASCADE SPIRAL · ${currentScale().toFixed(1)}×`
+                  : phase.number === 28
+                    ? `INVERSION CORE · ${currentScale().toFixed(1)}×`
           : `2-NODE LINKAGE · ${currentScale().toFixed(1)}×`,
     446,
     286,
@@ -4974,7 +5189,7 @@ function drawActivationPips() {
 
 function drawConveyor() {
   const direction = state.beltReversed ? -1 : 1;
-  if ([3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27].includes(currentPhase().number)) {
+  if ([3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27, 28].includes(currentPhase().number)) {
     drawActivationPips();
     drawBelt(680, 572, 210, direction, `BELT A · ${direction > 0 ? "→" : "←"}`);
     drawBelt(912, 572, 210, -direction, `BELT B · ${direction > 0 ? "←" : "→"}`);
@@ -5026,6 +5241,8 @@ function drawHud() {
                         ? "RAZOR HULL BREACH"
                       : phase.number === 27
                         ? "CAVERN INTEGRITY LOST"
+                      : phase.number === 28
+                        ? "CORE DESTABILIZED"
           : "LINKAGE OVERLOAD"
       : state.won
         ? "TRACE COMPLETE"
@@ -5079,7 +5296,9 @@ function drawHud() {
                                                     ? "RECOVER VISCOUS MOMENTUM"
                                                     : phase.number === 26
                                                       ? "MICRO-ADJUST THE RAZOR SCALE"
-                                                      : "RIDE THE AMBER CASCADE",
+                                                      : phase.number === 27
+                                                        ? "RIDE THE AMBER CASCADE"
+                                                        : "STABILIZE THE INVERSION CORE",
     72,
     99,
   );
@@ -5117,6 +5336,8 @@ function drawHud() {
             ? `FIXED ${RAZOR_SCALE.toFixed(1)}× · WAVE ${state.razorWavesCleared} CLEARED · REVERSAL IN ${next}`
           : phase.number === 27
             ? `WAVE ${state.cascadeWavesCleared} CLEARED · PATCHES ${state.resinBlocks.length}/${CASCADE_MAX_PATCHES} · REVERSAL IN ${next}`
+          : phase.number === 28
+            ? `CP ${state.checkpointIndex}/5 · ACT ${state.activations}/6+ · FLIP IN ${next}`
         : phase.number === 19
           ? `SEAL CHECKPOINT ${state.checkpointIndex}/5 · REVERSAL IN ${next}`
       : state.tutorialLocked
@@ -5139,7 +5360,7 @@ function drawHud() {
     context.roundRect(922, 154, 192 * (state.tension / 100), 8, 4);
     context.fill();
   }
-  if ([12, 14, 17, 20, 21, 22, 23, 24, 26, 27].includes(phase.number)) {
+  if ([12, 14, 17, 20, 21, 22, 23, 24, 26, 27, 28].includes(phase.number)) {
     const integrityColor = state.integrity <= 35 ? "#ff6258" : "#f3bd61";
     label(
       phase.number === 12
@@ -5158,6 +5379,8 @@ function drawHud() {
               ? `HULL ${state.integrity}% · ${Math.ceil(state.integrity / RAZOR_DRIP_DAMAGE)}/4 PIPS`
             : phase.number === 27
               ? `CAVERN INTEGRITY ${Math.ceil(state.integrity)}%`
+            : phase.number === 28
+              ? `CORE ${Math.ceil(state.integrity)}% · ${Math.ceil(state.integrity / INVERSION_DRIP_DAMAGE)}/4 PIPS`
           : `HULL INTEGRITY ${state.integrity}%`,
       922,
       145,
@@ -5233,6 +5456,8 @@ function drawHud() {
                                           ? "Extreme 4.0× micro-adjustments · moving drips pressure outer corners · paired belts flip every 3"
                                         : phase.number === 27
                                           ? "Staggered cascade over spiral · keep tracing to hold integrity · third flip clears a patch (+10%)"
+                                        : phase.number === 28
+                                          ? "Rapid activations (<2.8s) · both drip tracks flip on every 3rd activation · lock all 5 checkpoints"
                                           : "Trace checkpoints in order · narrow projected corridor · slow-cure blocks last 9.5s",
     72,
     642,
@@ -5254,6 +5479,7 @@ function render() {
   updateViscousDrips();
   updateRazorDrips();
   updateAmberCascade();
+  updateInversionCore();
   drawBackground();
   drawBlueprint();
   drawWall();
