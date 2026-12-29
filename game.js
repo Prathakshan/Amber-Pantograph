@@ -91,6 +91,16 @@ const FRACTURE_DRIP_SPEED = 96;
 const FRACTURE_DRIP_DAMAGE = 25;
 const FRACTURE_REVERSAL_GUARD_MS = 900;
 const FRACTURE_DRIP_LANES = [740, 850, 960];
+const FINALE_FIRST_DRIP_MS = 1450;
+const FINALE_DRIP_WARNING_MS = 950;
+const FINALE_DRIP_BEAT_MS = 1700;
+const FINALE_DRIP_CYCLE_PAUSE_MS = 3000;
+const FINALE_DRIP_SPEED = 88;
+const FINALE_DRIFT_SPEED = 50;
+const FINALE_DRIFT_DISTANCE = 130;
+const FINALE_DRIP_DAMAGE = 25;
+const FINALE_DRIP_LANES = [760, 870, 1000];
+const FINALE_DRIP_DIRECTIONS = [1, -1, 1];
 const CRUSTED_PERIMETER = [
   { edge: "upper", x: 820, y: 240 },
   { edge: "right", x: 920, y: 360 },
@@ -427,6 +437,27 @@ const PHASES = [
     wallTolerance: 28,
     completionThreshold: 0.9,
   },
+  {
+    number: 21,
+    name: "Finale Breach",
+    inputPath: [
+      { x: 300, y: 310 },
+      { x: 350, y: 305 },
+      { x: 395, y: 315 },
+      { x: 420, y: 350 },
+      { x: 385, y: 365 },
+      { x: 410, y: 415 },
+      { x: 365, y: 390 },
+      { x: 345, y: 365 },
+      { x: 310, y: 400 },
+      { x: 280, y: 370 },
+      { x: 300, y: 340 },
+      { x: 300, y: 310 },
+    ],
+    inputTolerance: 6,
+    wallTolerance: 18,
+    completionThreshold: 0.9,
+  },
 ];
 
 const state = {
@@ -460,6 +491,7 @@ const state = {
   nextDripLane: 0,
   fractureCycle: 1,
   phase20ReversalGuardUntil: 0,
+  finaleCycle: 1,
   integrity: 100,
   nodeLatched: false,
   nodeLocks: 0,
@@ -672,6 +704,13 @@ function phaseComplete() {
       state.coverage.every((segment) => segmentProgress(segment) >= phase.completionThreshold)
     );
   }
+  if (phase.number === 21) {
+    return (
+      state.activations >= 3 &&
+      state.integrity > 0 &&
+      state.coverage.every((segment) => segmentProgress(segment) >= phase.completionThreshold)
+    );
+  }
   if (phase.number === 13) {
     return (
       state.activations >= 3 &&
@@ -770,6 +809,18 @@ function samplePointer() {
   }
 
   const output = project(state.pointer);
+  if (
+    phase.number === 21 &&
+    (output.x < CAVERN_BOUNDS.left ||
+      output.x > CAVERN_BOUNDS.right ||
+      output.y < CAVERN_BOUNDS.top ||
+      output.y > CAVERN_BOUNDS.bottom)
+  ) {
+    state.previousSample = null;
+    state.traceBreak = true;
+    setStatus("Stylus exceeded wall reach. Steer the projected tip back inside the amber boundary before tracing.");
+    return;
+  }
   if (
     phase.number === 19 &&
     state.resinBlocks.some(
@@ -947,7 +998,7 @@ function beginActivation() {
     } else if (currentPhase().number === 20) {
       state.phase20ReversalGuardUntil = performance.now() + FRACTURE_REVERSAL_GUARD_MS;
       setStatus(`Activation ${state.activations}: both belts reversed. Counterflow shields the stylus for one beat.`);
-    } else if ([3, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16].includes(currentPhase().number)) {
+    } else if ([3, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 21].includes(currentPhase().number)) {
       setStatus(`Activation ${state.activations}: both adjacent belts reversed. All three pips lit.`);
     } else {
       setStatus(`Activation ${state.activations}: the idle conveyor reversed direction.`);
@@ -977,6 +1028,8 @@ function beginActivation() {
               ? `Activation ${state.activations}. Checkpoint ${state.checkpointIndex}/5; plan the next step before the 3-pip chime.`
             : currentPhase().number === 20
               ? `Activation ${state.activations}. Read the drip rhythm; reserve the reversal beat for a falling lane.`
+            : currentPhase().number === 21
+              ? `Activation ${state.activations}. Track the moving resin and stay inside wall reach.`
             : currentPhase().number === 8
               ? `Short burst ${state.activations}. Trace one corridor segment, then release at the corner.`
               : `Pantograph activated (${state.activations}). Trace the miniature line.`,
@@ -1377,6 +1430,68 @@ function updateFractureDrips() {
   if (phaseComplete()) finishPhase();
 }
 
+function updateFinaleDrips() {
+  if (currentPhase().number !== 21 || !state.tutorialLocked || state.won || state.lost) return;
+
+  const now = performance.now();
+  if (!state.nextDripAt) state.nextDripAt = now + FINALE_FIRST_DRIP_MS;
+  if (now >= state.nextDripAt) {
+    const lane = state.nextDripLane;
+    const cycle = state.finaleCycle;
+    const x = FINALE_DRIP_LANES[lane];
+    state.resinDrips.push({
+      lane,
+      x,
+      startX: x,
+      y: 205,
+      startedAt: now,
+      falling: false,
+      direction: FINALE_DRIP_DIRECTIONS[lane],
+      hitStylus: false,
+    });
+    state.nextDripLane = (lane + 1) % FINALE_DRIP_LANES.length;
+    if (state.nextDripLane === 0) state.finaleCycle += 1;
+    const nextDelay = lane === FINALE_DRIP_LANES.length - 1
+      ? FINALE_DRIP_CYCLE_PAUSE_MS
+      : FINALE_DRIP_BEAT_MS;
+    state.nextDripAt = now + nextDelay;
+    setStatus(`Finale cycle ${cycle}: rail ${lane + 1}/3 is glowing. Track its diagonal drift.`);
+  }
+
+  const activeDrops = [];
+  const stylus = state.active ? project(state.pointer) : null;
+  for (const drip of state.resinDrips) {
+    const elapsed = now - drip.startedAt;
+    drip.falling = elapsed >= FINALE_DRIP_WARNING_MS;
+    const fallSeconds = Math.max(0, (elapsed - FINALE_DRIP_WARNING_MS) / 1000);
+    drip.y = drip.falling ? 205 + fallSeconds * FINALE_DRIP_SPEED : 205;
+    drip.x = drip.startX + drip.direction * Math.min(
+      FINALE_DRIFT_DISTANCE,
+      fallSeconds * FINALE_DRIFT_SPEED,
+    );
+    if (drip.y > 520) continue;
+    activeDrops.push(drip);
+
+    if (
+      state.active &&
+      drip.falling &&
+      !drip.hitStylus &&
+      Math.hypot(stylus.x - drip.x, stylus.y - drip.y) <= RESIN_DRIP_RADIUS + 8
+    ) {
+      drip.hitStylus = true;
+      state.integrity = clamp(state.integrity - FINALE_DRIP_DAMAGE, 0, 100);
+      if (state.integrity === 0) {
+        losePhase();
+        return;
+      }
+      const remainingPips = Math.ceil(state.integrity / FINALE_DRIP_DAMAGE);
+      setStatus(`Drifting resin hit the stylus: ${remainingPips} hull pip${remainingPips === 1 ? "" : "s"} left.`);
+    }
+  }
+  state.resinDrips = activeDrops;
+  if (phaseComplete()) finishPhase();
+}
+
 function updateCounterCurrentDrips() {
   if (currentPhase().number !== 15 || !state.tutorialLocked || state.won || state.lost) return;
 
@@ -1496,6 +1611,15 @@ function losePhase() {
       "<li>Restart Phase 20 with four hull pips.</li><li>Pause the active stylus through falling drips; the third-activation reversal shields it briefly.</li><li>Trace every loop segment and finish with at least one pip remaining.</li>";
     dialogAction.textContent = "Retry Phase 20";
     setStatus("Hull integrity depleted by fracture-gate drips. Phase 20 failed.");
+  } else if (currentPhase().number === 21) {
+    dialogEyebrow.textContent = "HULL INTEGRITY LOST";
+    dialogTitle.textContent = "The finale breach collapsed";
+    dialogCopy.textContent =
+      "Lateral resin sweeps overwhelmed the hull. Watch each rail's direction, keep the projected stylus within wall reach, and pause through crossings.";
+    dialogInstructions.innerHTML =
+      "<li>Retry Phase 21 with four hull pips.</li><li>Follow each glowing rail to predict where its drip will drift.</li><li>Trace the polygon only while the stylus is inside the amber wall boundary.</li>";
+    dialogAction.textContent = "Retry Phase 21";
+    setStatus("Hull integrity depleted by drifting resin. Phase 21 failed.");
   } else {
     dialogEyebrow.textContent = "LINKAGE OVERLOAD";
     dialogTitle.textContent = "Tension maxed out";
@@ -1696,12 +1820,18 @@ function finishPhase() {
       "You cleared every seal checkpoint, kept the projected stylus inside its narrow angle corridor, and planned around the long-lived resin and three-pip belt reversals.";
     dialogInstructions.innerHTML =
       "<li>All nineteen calibration phases are complete.</li><li>Replay Phase 19 to practice the slow-cure seal trace.</li>";
-  } else {
+  } else if (phase.number === 20) {
     dialogTitle.textContent = "Fracture gate traversed";
     dialogCopy.textContent =
       `You traced the dense amber loop through the three-drip rhythm and broke the gate with ${Math.ceil(state.integrity / FRACTURE_DRIP_DAMAGE)} hull pip${Math.ceil(state.integrity / FRACTURE_DRIP_DAMAGE) === 1 ? "" : "s"} remaining.`;
     dialogInstructions.innerHTML =
       "<li>All twenty calibration phases are complete.</li><li>Replay Phase 20 to practice the fracture-gate reversal timing.</li>";
+  } else {
+    dialogTitle.textContent = "Finale breach sealed";
+    dialogCopy.textContent =
+      `You traced the sharp polygon inside the wall's reach, read the lateral resin rails, and reversed both belts every third activation with ${Math.ceil(state.integrity / FINALE_DRIP_DAMAGE)} hull pip${Math.ceil(state.integrity / FINALE_DRIP_DAMAGE) === 1 ? "" : "s"} remaining.`;
+    dialogInstructions.innerHTML =
+      "<li>All twenty-one calibration phases are complete.</li><li>Replay Phase 21 to practice tracking the drifting resin rails.</li>";
   }
   dialogAction.textContent = phase.number < PHASES.length
     ? `Continue to Phase ${phase.number + 1}`
@@ -1726,6 +1856,7 @@ function showTutorial() {
   state.nextDripLane = 0;
   state.fractureCycle = 1;
   state.phase20ReversalGuardUntil = 0;
+  state.finaleCycle = 1;
   state.integrity = 100;
   state.nodeLatched = false;
   state.nodeLocks = 0;
@@ -1868,6 +1999,11 @@ function showTutorial() {
       "Trace the dense closed loop while three amber drip lanes cycle in rhythm. Every third activation reverses both belts and creates a brief counterflow guard for the active stylus.";
     dialogInstructions.innerHTML =
       "<li>Watch the three glowing cracks and pause tracing as each drip crosses the wall.</li><li>Count the activation pips; the third-activation reversal protects the stylus for one beat.</li><li>Complete every loop segment with at least one of your four hull pips remaining.</li>";
+  } else if (phase.number === 21) {
+    dialogCopy.textContent =
+      "Trace the sharp-sided polygon inside the marked wall reach while ceiling resin drifts laterally along three telegraph rails.";
+    dialogInstructions.innerHTML =
+      "<li>Follow each rail's glowing arrow to predict the drop's sideways path as it falls.</li><li>Keep the projected stylus inside the amber wall boundary; leaving reach breaks the trace.</li><li>Protect your hull and reverse both adjacent conveyors every third activation.</li>";
   } else if (phase.number === 8) {
     dialogCopy.textContent =
       "Follow the tight projected corridor one short activation burst at a time. Release at every corner before starting the next segment.";
@@ -1990,6 +2126,8 @@ function lockTutorial() {
   if (phase.number === 17) state.nextDripAt = performance.now() + PENDULUM_FIRST_DRIP_MS;
   if (phase.number === 18) state.nextDripAt = performance.now() + SPLIT_CRUST_FIRST_DRIP_MS;
   if (phase.number === 19) state.nextDripAt = performance.now() + SLOW_CURE_FIRST_DRIP_MS;
+  if (phase.number === 20) state.nextDripAt = performance.now() + FRACTURE_FIRST_DRIP_MS;
+  if (phase.number === 21) state.nextDripAt = performance.now() + FINALE_FIRST_DRIP_MS;
   setStatus(
     phase.number === 1
       ? "Tutorial locked. Trace the straight blueprint line onto the wall."
@@ -2027,6 +2165,10 @@ function lockTutorial() {
                                       ? `High-scale ratio ${PENDULUM_SCALE.toFixed(1)}×. Pause your active trace through warned drips; both flanking belts reverse every third activation.`
                                         : phase.number === 18
                                           ? "Trace both paths in order; activation three feeds Path 2 and hardened blocks thaw on the wall."
+                                        : phase.number === 20
+                                          ? "Trace the dense loop; read the three-drip rhythm and time the reversal guard."
+                                        : phase.number === 21
+                                          ? "Trace inside wall reach; follow lateral drips and reverse both belts every third activation."
                                           : "Trace all five checkpoints through the narrow corridor; plan around long-lived crusts and the third-activation reversal.",
   );
 }
@@ -2199,6 +2341,8 @@ function drawBlueprint() {
       ? "TWIN BLUEPRINTS · TRACE IN ORDER"
       : phase.number === 20
         ? "DENSE FRACTURE LOOP · THREE-DRIP RHYTHM"
+        : phase.number === 21
+          ? "FINAL POLYGON · FOLLOW THE DRIFT RAILS"
         : "MINIATURE BLUEPRINT",
     74,
     235,
@@ -2341,6 +2485,14 @@ function drawBlueprint() {
       "#edc27c",
       9,
     );
+  } else if (phase.number === 21) {
+    label(
+      `FINALE CYCLE ${state.finaleCycle} · TRACK ALL THREE RAILS`,
+      75,
+      462,
+      "#edc27c",
+      9,
+    );
   }
   label(
     phase.number === 1
@@ -2381,6 +2533,8 @@ function drawBlueprint() {
                       ? `SEAL CHECKPOINT ${state.checkpointIndex}/5 · NARROW STYLUS CORRIDOR`
                       : phase.number === 20
                         ? "DENSE LOOP · TRACE EVERY SEGMENT · SURVIVE THE DRIP CYCLE"
+                        : phase.number === 21
+                          ? "SHARP POLYGON · STAY WITHIN WALL REACH"
                       : `CHECKPOINTS ${state.checkpointIndex}/6 · RECOVER WALL OVERSHOOTS`,
     74,
     496,
@@ -2391,6 +2545,84 @@ function drawBlueprint() {
 
 function drawResinTelegraphs() {
   const phase = currentPhase();
+  if (phase.number === 21) {
+    const warningLanes = new Set(
+      state.resinDrips.filter((drip) => !drip.falling).map((drip) => drip.lane),
+    );
+    context.save();
+    for (let lane = 0; lane < FINALE_DRIP_LANES.length; lane += 1) {
+      const startX = FINALE_DRIP_LANES[lane];
+      const direction = FINALE_DRIP_DIRECTIONS[lane];
+      const endX = startX + direction * FINALE_DRIFT_DISTANCE;
+      const isWarning =
+        warningLanes.has(lane) ||
+        (state.resinDrips.length === 0 && lane === state.nextDripLane);
+      context.strokeStyle = isWarning
+        ? "rgba(255, 194, 91, 0.92)"
+        : "rgba(223, 166, 91, 0.28)";
+      context.shadowColor = isWarning ? "rgba(255, 171, 56, 0.72)" : "transparent";
+      context.shadowBlur = isWarning ? 12 : 0;
+      context.lineWidth = isWarning ? 3 : 2;
+      context.setLineDash([6, 6]);
+      context.beginPath();
+      context.moveTo(startX, 184);
+      context.lineTo(endX, 184);
+      context.stroke();
+      context.setLineDash([]);
+      context.beginPath();
+      context.moveTo(endX - direction * 9, 179);
+      context.lineTo(endX, 184);
+      context.lineTo(endX - direction * 9, 189);
+      context.stroke();
+      context.setLineDash([4, 8]);
+      context.lineWidth = isWarning ? 3 : 1;
+      context.beginPath();
+      context.moveTo(startX, 205);
+      context.lineTo(endX, 520);
+      context.stroke();
+      context.setLineDash([]);
+      context.beginPath();
+      context.moveTo(startX - 13, 133);
+      context.lineTo(startX - 6, 141);
+      context.lineTo(startX - 10, 149);
+      context.lineTo(startX + 2, 156);
+      context.lineTo(startX - 1, 164);
+      context.lineTo(startX + 12, 174);
+      context.stroke();
+    }
+    for (const drip of state.resinDrips) {
+      context.strokeStyle = "rgba(255, 195, 91, 0.5)";
+      context.lineWidth = drip.falling ? 5 : 2;
+      context.setLineDash([]);
+      context.beginPath();
+      context.moveTo(drip.startX, 205);
+      context.lineTo(drip.x, drip.y - 7);
+      context.stroke();
+      context.fillStyle = "#ffc65c";
+      context.shadowColor = "#ffae3d";
+      context.shadowBlur = drip.falling ? 18 : 10;
+      context.beginPath();
+      context.ellipse(
+        drip.x,
+        drip.y,
+        drip.falling ? 8 : 5,
+        drip.falling ? 13 : 7,
+        0,
+        0,
+        Math.PI * 2,
+      );
+      context.fill();
+    }
+    context.restore();
+    label(
+      `LATERAL RESIN RAILS · CYCLE ${state.finaleCycle} · FOLLOW ARROWS`,
+      700,
+      192,
+      "#edc27c",
+      10,
+    );
+    return;
+  }
   if (phase.number === 20) {
     const warningLanes = new Set(
       state.resinDrips.filter((drip) => !drip.falling).map((drip) => drip.lane),
@@ -3056,6 +3288,20 @@ function drawWall() {
     context.restore();
     label("CAVERN BOUNDS", CAVERN_BOUNDS.left + 8, CAVERN_BOUNDS.top + 18, "#f2d49a", 10);
   }
+  if (phase.number === 21) {
+    context.save();
+    context.setLineDash([6, 7]);
+    context.strokeStyle = "rgba(115, 222, 207, 0.82)";
+    context.lineWidth = 2;
+    context.strokeRect(
+      CAVERN_BOUNDS.left,
+      CAVERN_BOUNDS.top,
+      CAVERN_BOUNDS.right - CAVERN_BOUNDS.left,
+      CAVERN_BOUNDS.bottom - CAVERN_BOUNDS.top,
+    );
+    context.restore();
+    label("SAFE WALL REACH · KEEP THE PROJECTED TIP INSIDE", CAVERN_BOUNDS.left + 8, CAVERN_BOUNDS.top + 18, "#83dacc", 10);
+  }
   context.save();
   context.lineCap = "round";
   context.lineJoin = "round";
@@ -3173,6 +3419,8 @@ function drawWall() {
                                             ? `SLOW CURE · SEAL CHECKPOINT ${state.checkpointIndex}/5 · NARROW SAFE CORRIDOR`
                                               : phase.number === 20
                                                 ? `FRACTURE GATE · HULL ${Math.ceil(state.integrity / FRACTURE_DRIP_DAMAGE)}/4 PIPS · THREE-DRIP CYCLE`
+                                                : phase.number === 21
+                                                  ? `FINALE BREACH · HULL ${Math.ceil(state.integrity / FINALE_DRIP_DAMAGE)}/4 PIPS · RAIL ${state.nextDripLane + 1}/3`
                     : phase.number === 8
                       ? "NARROW CORRIDOR · RELEASE AT EACH CORNER"
                       : `CHECKPOINTS ${state.checkpointIndex}/6 · TENSION ${Math.round(state.tension)}%`,
@@ -3465,7 +3713,7 @@ function drawActivationPips() {
 
 function drawConveyor() {
   const direction = state.beltReversed ? -1 : 1;
-  if ([3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20].includes(currentPhase().number)) {
+  if ([3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21].includes(currentPhase().number)) {
     drawActivationPips();
     drawBelt(680, 572, 210, direction, `BELT A · ${direction > 0 ? "→" : "←"}`);
     drawBelt(912, 572, 210, -direction, `BELT B · ${direction > 0 ? "←" : "→"}`);
@@ -3505,6 +3753,8 @@ function drawHud() {
                   ? "PENDULUM HULL BREACH"
                     : phase.number === 20
                       ? "FRACTURE HULL BREACH"
+                      : phase.number === 21
+                        ? "FINALE HULL BREACH"
           : "LINKAGE OVERLOAD"
       : state.won
         ? "TRACE COMPLETE"
@@ -3546,7 +3796,9 @@ function drawHud() {
                                           ? `TRACE PATH ${state.splitPathIndex + 1} OF 2`
                                           : phase.number === 19
                                             ? "BREAK THE CAVERN SEAL"
-                                            : "SURVIVE THE FRACTURE GATE",
+                                            : phase.number === 20
+                                              ? "SURVIVE THE FRACTURE GATE"
+                                              : "BREACH THE FINALE",
     72,
     99,
   );
@@ -3572,6 +3824,8 @@ function drawHud() {
         ? `PATH ${state.splitPathIndex + 1}/2 · BELT FLIP IN ${next}`
         : phase.number === 20
           ? `DRIP CYCLE ${state.fractureCycle} · BEAT ${state.nextDripLane + 1}/3 · REVERSAL IN ${next}`
+          : phase.number === 21
+            ? `DRIFT CYCLE ${state.finaleCycle} · RAIL ${state.nextDripLane + 1}/3 · REVERSAL IN ${next}`
         : phase.number === 19
           ? `SEAL CHECKPOINT ${state.checkpointIndex}/5 · REVERSAL IN ${next}`
       : state.tutorialLocked
@@ -3594,13 +3848,15 @@ function drawHud() {
     context.roundRect(922, 154, 192 * (state.tension / 100), 8, 4);
     context.fill();
   }
-  if ([12, 14, 17, 20].includes(phase.number)) {
+  if ([12, 14, 17, 20, 21].includes(phase.number)) {
     const integrityColor = state.integrity <= 35 ? "#ff6258" : "#f3bd61";
     label(
       phase.number === 12
         ? `NODE INTEGRITY ${state.integrity}%`
         : phase.number === 20
           ? `HULL ${state.integrity}% · ${Math.ceil(state.integrity / FRACTURE_DRIP_DAMAGE)}/4 PIPS`
+          : phase.number === 21
+            ? `HULL ${state.integrity}% · ${Math.ceil(state.integrity / FINALE_DRIP_DAMAGE)}/4 PIPS`
           : `HULL INTEGRITY ${state.integrity}%`,
       922,
       145,
@@ -3664,6 +3920,8 @@ function drawHud() {
                                           ? `Trace Path ${state.splitPathIndex + 1}/2 · third activation feeds Path 2 · wait for crusts to thaw`
                                         : phase.number === 20
                                           ? "Trace the dense loop · dodge each three-drip burst · time the reversal guard"
+                                        : phase.number === 21
+                                          ? "Trace inside wall reach · follow the moving rail arrows · paired belts flip every 3"
                                           : "Trace checkpoints in order · narrow projected corridor · slow-cure blocks last 9.5s",
     72,
     642,
@@ -3680,6 +3938,7 @@ function render() {
   updateCounterCurrentDrips();
   updatePendulumDrips();
   updateFractureDrips();
+  updateFinaleDrips();
   drawBackground();
   drawBlueprint();
   drawWall();
