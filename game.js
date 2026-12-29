@@ -169,6 +169,23 @@ const INVERSION_TRACKS = [
   { label: "A", startX: 690, startY: 284, endX: 1070, endY: 324, speed: 0.36 },
   { label: "B", startX: 1070, startY: 432, endX: 690, endY: 392, speed: 0.40 },
 ];
+const MAELSTROM_FIRST_DRIP_MS = 1200;
+const MAELSTROM_DRIP_WARNING_MS = 580;
+const MAELSTROM_DRIP_INTERVAL_MS = 2300;
+const MAELSTROM_DRIP_SPEED = 175;
+const MAELSTROM_DRIFT_SPEED = 68;
+const MAELSTROM_DRIP_DAMAGE = 25;
+const MAELSTROM_BLOCK_DURATION_MS = 8500;
+const MAELSTROM_BLOCK_RADIUS = 24;
+const MAELSTROM_MAX_BLOCKS = 2;
+const MAELSTROM_REVERSAL_THAW_MS = 3000;
+const MAELSTROM_LANES = [760, 890, 1010];
+const MAELSTROM_BLOCK_SITES = [
+  { edge: "Zone A west", x: 830, y: 427.5 },
+  { edge: "Zone A east", x: 950, y: 427.5 },
+  { edge: "Zone B west", x: 790, y: 265 },
+  { edge: "Zone B east", x: 990, y: 265 },
+];
 const PRESSURE_SCALE = 2.5;
 const PRESSURE_FIRST_DRIP_MS = 1350;
 const PRESSURE_DRIP_WARNING_MS = 650;
@@ -653,6 +670,26 @@ const PHASES = [
     checkpointRadius: 12,
     completionThreshold: 0.9,
   },
+  {
+    number: 29,
+    name: "Fossil Maelstrom",
+    inputPath: [
+      { x: 340, y: 360 },
+      { x: 300, y: 315 },
+      { x: 340, y: 305 },
+      { x: 380, y: 315 },
+      { x: 340, y: 360 },
+      { x: 300, y: 398 },
+      { x: 340, y: 400 },
+      { x: 380, y: 398 },
+      { x: 340, y: 360 },
+    ],
+    wallCrossing: { x: 890, y: 360 },
+    scaleZoneSequence: [0, 0, 0, 0, 1, 1, 1, 1],
+    inputTolerance: 6,
+    wallTolerance: 14,
+    completionThreshold: 0.9,
+  },
 ];
 
 const state = {
@@ -704,6 +741,7 @@ const state = {
   lastInversionActivationAt: 0,
   lastInversionUpdateAt: 0,
   inversionFlipFlashUntil: 0,
+  maelstromBlocksCreated: 0,
   integrity: 100,
   nodeLatched: false,
   nodeLocks: 0,
@@ -741,14 +779,14 @@ function currentScale() {
   if (currentPhase().number === 22) return PRESSURE_SCALE;
   if (currentPhase().number === 24) return VISCOUS_SCALE;
   if (currentPhase().number === 26) return RAZOR_SCALE;
-  return [3, 7, 10].includes(currentPhase().number)
+  return [3, 7, 10, 29].includes(currentPhase().number)
     ? SCALE_MULTIPLIERS[state.scaleIndex]
     : SCALE;
 }
 
 function currentPivot(scale = currentScale()) {
   const phase = currentPhase();
-  if ([7, 10].includes(phase.number)) {
+  if ([7, 10, 29].includes(phase.number)) {
     const crossing = phase.inputPath[0];
     return {
       x: (phase.wallCrossing.x + scale * crossing.x) / (1 + scale),
@@ -821,14 +859,14 @@ function nearestPathSegment(point) {
       phase.nodeSequence[nearest.segment] !== state.activeNode;
     const previousSegment = state.previousSample ? state.previousSample.segment : null;
     const tiedTracePrefersCandidate =
-      [7, 10, 23, 24, 26, 27, 28].includes(phase.number) &&
+      [7, 10, 23, 24, 26, 27, 28, 29].includes(phase.number) &&
       nearest &&
       Math.abs(distance - nearest.distance) < 0.001 &&
       previousSegment !== null &&
       Math.abs(index - previousSegment) === 1 &&
       Math.abs(nearest.segment - previousSegment) !== 1;
     const tiedZonePrefersCandidate =
-      [7, 10].includes(phase.number) &&
+      [7, 10, 29].includes(phase.number) &&
       nearest &&
       Math.abs(distance - nearest.distance) < 0.001 &&
       phase.scaleZoneSequence[index] === state.scaleIndex &&
@@ -860,7 +898,7 @@ function progress() {
     }
     return sampleCount === 0 ? 0 : covered / sampleCount;
   }
-  if ([7, 10].includes(currentPhase().number)) {
+  if ([7, 10, 29].includes(currentPhase().number)) {
     for (let index = 0; index < currentPhase().scaleZoneSequence.length; index += 1) {
       const zone = currentPhase().scaleZoneSequence[index];
       for (const sample of state.coverageByScale[zone][index]) covered += sample;
@@ -919,6 +957,17 @@ function phaseComplete() {
       state.checkpointIndex === phase.inputPath.length - 2 &&
       state.integrity > 0 &&
       state.coverage.every((segment) => segmentProgress(segment) >= phase.completionThreshold)
+    );
+  }
+  if (phase.number === 29) {
+    return (
+      state.scaleChanged &&
+      state.activations >= 3 &&
+      state.integrity > 0 &&
+      state.maelstromBlocksCreated > 0 &&
+      phase.scaleZoneSequence.every((zone, index) =>
+        segmentProgress(state.coverageByScale[zone][index]) >= phase.completionThreshold,
+      )
     );
   }
   if (phase.number === 16) {
@@ -1058,7 +1107,7 @@ function samplePointer() {
     }
     return;
   }
-  if ([19, 22, 26].includes(phase.number) && nearest.distance * currentScale() > phase.wallTolerance) {
+  if ([19, 22, 26, 29].includes(phase.number) && nearest.distance * currentScale() > phase.wallTolerance) {
     state.previousSample = null;
     state.traceBreak = true;
     setStatus(
@@ -1066,7 +1115,9 @@ function samplePointer() {
         ? "Pressure trace overshot the wall corridor. Release the clamp and re-center before tracing."
         : phase.number === 26
           ? "Razor scale slip: micro-adjust back into the narrow 4.0× corridor."
-          : "Stylus angle left the narrow wall corridor. Feather back onto the highlighted checkpoint line.",
+          : phase.number === 29
+            ? "Maelstrom tolerance exceeded! Center inside the tight dual-scale corridor."
+            : "Stylus angle left the narrow wall corridor. Feather back onto the highlighted checkpoint line.",
     );
     return;
   }
@@ -1083,13 +1134,15 @@ function samplePointer() {
     return;
   }
 
-  if ([7, 10].includes(phase.number) && phase.scaleZoneSequence[nearest.segment] !== state.scaleIndex) {
+  if ([7, 10, 29].includes(phase.number) && phase.scaleZoneSequence[nearest.segment] !== state.scaleIndex) {
     state.previousSample = null;
     state.traceBreak = true;
     setStatus(
       phase.number === 10
         ? `Switch to Zone ${phase.scaleZoneSequence[nearest.segment] === 0 ? "A" : "B"} to trace this seal arm.`
-        : `Switch to Zone ${phase.scaleZoneSequence[nearest.segment] === 0 ? "A" : "B"} to trace this loop.`,
+        : phase.number === 29
+          ? `Press T to swap to Zone ${phase.scaleZoneSequence[nearest.segment] === 0 ? "A (1.5×)" : "B (2.5×)"} for this wing.`
+          : `Switch to Zone ${phase.scaleZoneSequence[nearest.segment] === 0 ? "A" : "B"} to trace this loop.`,
     );
     return;
   }
@@ -1154,7 +1207,7 @@ function samplePointer() {
   }
 
   if (
-    [13, 16, 18, 22, 27].includes(phase.number) &&
+    [13, 16, 18, 22, 27, 29].includes(phase.number) &&
     state.resinBlocks.some(
       (block) => Math.hypot(output.x - block.x, output.y - block.y) <= block.radius,
     )
@@ -1170,7 +1223,9 @@ function samplePointer() {
             ? "Hardened sap blocks this clamp. Release and trace open segments until the cluster thaws."
             : phase.number === 27
               ? "Hardened cascade patch blocks the spiral. Trigger a third-activation reversal to clear it fast."
-              : "Hardened resin blocks this edge. Trace the clear perimeter and return after it thaws.",
+              : phase.number === 29
+                ? "Lingering maelstrom block seals this wing. Swap zones or trigger a reversal to thaw it faster."
+                : "Hardened resin blocks this edge. Trace the clear perimeter and return after it thaws.",
     );
     return;
   }
@@ -1208,7 +1263,7 @@ function samplePointer() {
     setCoverage(nearest.segment, 1, nearest.t);
   }
   state.previousSample = { segment: nearest.segment, t: nearest.t };
-  if ([7, 10].includes(phase.number)) {
+  if ([7, 10, 29].includes(phase.number)) {
     state.lastCoveredSegment = nearest.segment;
     state.lastCoveredIndex = clamp(
       Math.round(nearest.t * (COVERAGE_SAMPLES - 1)),
@@ -1322,6 +1377,14 @@ function beginActivation() {
       setStatus(
         `Activation ${state.activations}: belts inverted! Both moving drip trajectories reversed direction.`,
       );
+    } else if (currentPhase().number === 29) {
+      for (const block of state.resinBlocks) {
+        block.thawsAt -= MAELSTROM_REVERSAL_THAW_MS;
+      }
+      state.resinBlocks = state.resinBlocks.filter((block) => block.thawsAt > performance.now());
+      setStatus(
+        `Activation ${state.activations}: maelstrom reversed! Drift flipped and lingering blocks thawed 3s faster.`,
+      );
     } else if ([3, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 21, 22].includes(currentPhase().number)) {
       setStatus(`Activation ${state.activations}: both adjacent belts reversed. All three pips lit.`);
     } else {
@@ -1366,6 +1429,8 @@ function beginActivation() {
               ? `Activation ${state.activations}. Keep tracing the spiral; ride the third reversal to clear patches and stabilize.`
             : currentPhase().number === 28
               ? `Core pulse ${state.activations}. Track A & B flip on the next third-activation beat.`
+            : currentPhase().number === 29
+              ? `Activation ${state.activations}. Swap zones (T) around lingering blocks; 3rd flip thaws them faster.`
             : currentPhase().number === 8
               ? `Short burst ${state.activations}. Trace one corridor segment, then release at the corner.`
               : `Pantograph activated (${state.activations}). Trace the miniature line.`,
@@ -2255,6 +2320,84 @@ function updateInversionCore() {
   if (phaseComplete()) finishPhase();
 }
 
+function updateFossilMaelstrom() {
+  if (currentPhase().number !== 29 || !state.tutorialLocked || state.won || state.lost) return;
+
+  const now = performance.now();
+  state.resinBlocks = state.resinBlocks.filter((block) => block.thawsAt > now);
+
+  if (!state.nextDripAt) state.nextDripAt = now + MAELSTROM_FIRST_DRIP_MS;
+  if (now >= state.nextDripAt) {
+    const lane = state.nextDripLane;
+    const startX = MAELSTROM_LANES[lane];
+    const driftDirection = state.beltReversed ? -1 : 1;
+    const site = MAELSTROM_BLOCK_SITES[state.maelstromBlocksCreated % MAELSTROM_BLOCK_SITES.length];
+    state.resinDrips.push({
+      lane,
+      x: startX,
+      startX,
+      y: 205,
+      startedAt: now,
+      falling: false,
+      direction: driftDirection,
+      hitStylus: false,
+      site,
+    });
+    state.nextDripLane = (lane + 1) % MAELSTROM_LANES.length;
+    state.nextDripAt = now + MAELSTROM_DRIP_INTERVAL_MS;
+  }
+
+  const activeDrops = [];
+  const stylus = state.active ? project(state.pointer) : null;
+  for (const drip of state.resinDrips) {
+    const elapsed = now - drip.startedAt;
+    drip.falling = elapsed >= MAELSTROM_DRIP_WARNING_MS;
+    const fallSeconds = Math.max(0, (elapsed - MAELSTROM_DRIP_WARNING_MS) / 1000);
+    drip.y = drip.falling ? 205 + fallSeconds * MAELSTROM_DRIP_SPEED : 205;
+    drip.x = clamp(
+      drip.startX + drip.direction * fallSeconds * MAELSTROM_DRIFT_SPEED,
+      CAVERN_BOUNDS.left + 12,
+      CAVERN_BOUNDS.right - 12,
+    );
+    if (drip.y > 520) {
+      if (
+        state.resinBlocks.length < MAELSTROM_MAX_BLOCKS &&
+        !state.resinBlocks.some((b) => Math.hypot(b.x - drip.site.x, b.y - drip.site.y) < 12)
+      ) {
+        state.resinBlocks.push({
+          ...drip.site,
+          radius: MAELSTROM_BLOCK_RADIUS,
+          thawsAt: now + MAELSTROM_BLOCK_DURATION_MS,
+        });
+        state.maelstromBlocksCreated += 1;
+        setStatus(`Lingering block hardened on ${drip.site.edge}. Swap zones or reverse belts to thaw faster!`);
+      }
+      continue;
+    }
+    activeDrops.push(drip);
+
+    if (
+      state.active &&
+      drip.falling &&
+      !drip.hitStylus &&
+      Math.hypot(stylus.x - drip.x, stylus.y - drip.y) <= RESIN_DRIP_RADIUS + 6
+    ) {
+      drip.hitStylus = true;
+      state.integrity = clamp(state.integrity - MAELSTROM_DRIP_DAMAGE, 0, 100);
+      if (state.integrity === 0) {
+        losePhase();
+        return;
+      }
+      const remainingPips = Math.ceil(state.integrity / MAELSTROM_DRIP_DAMAGE);
+      setStatus(
+        `High-speed maelstrom drip hit! ${remainingPips} hull pip${remainingPips === 1 ? "" : "s"} remaining.`,
+      );
+    }
+  }
+  state.resinDrips = activeDrops;
+  if (phaseComplete()) finishPhase();
+}
+
 function updateCounterCurrentDrips() {
   if (currentPhase().number !== 15 || !state.tutorialLocked || state.won || state.lost) return;
 
@@ -2437,6 +2580,15 @@ function losePhase() {
       "<li>Retry Phase 28 with four hull pips and all five checkpoints reset.</li><li>Activate at least once every 2.8 seconds to prevent stability drain.</li><li>Every third activation flips both belts AND instantly reverses both drip trajectories.</li>";
     dialogAction.textContent = "Retry Phase 28";
     setStatus("Inversion core integrity depleted. Phase 28 failed.");
+  } else if (currentPhase().number === 29) {
+    dialogEyebrow.textContent = "HULL INTEGRITY LOST";
+    dialogTitle.textContent = "The fossil maelstrom overwhelmed the trace";
+    dialogCopy.textContent =
+      "High-speed moving drips drained your hull while lingering blocks sealed the compound wings. Swap zones with T around blocked wings and use third-activation reversals to speed thawing.";
+    dialogInstructions.innerHTML =
+      "<li>Retry Phase 29 with four hull pips and both scaling zones reset.</li><li>Zone A uses 1.5× and Zone B uses 2.5× inside a tight 14 px wall corridor.</li><li>Every third activation flips drip drift and shaves 3.0 seconds off lingering blocks.</li>";
+    dialogAction.textContent = "Retry Phase 29";
+    setStatus("Fossil maelstrom depleted the hull. Phase 29 failed.");
   } else {
     dialogEyebrow.textContent = "LINKAGE OVERLOAD";
     dialogTitle.textContent = "Tension maxed out";
@@ -2689,6 +2841,12 @@ function finishPhase() {
       `You kept up the rapid activations, read both reversing drip trajectories alongside the belt flips, and locked all five core checkpoints with ${Math.ceil(state.integrity)}% integrity remaining.`;
     dialogInstructions.innerHTML =
       "<li>Phase 28 — Inversion Core complete.</li><li>Replay Phase 28 to sharpen your inversion rhythm.</li>";
+  } else if (phase.number === 29) {
+    dialogTitle.textContent = "Fossil maelstrom conquered";
+    dialogCopy.textContent =
+      `You chained both scaling zones through high-speed moving drips and lingering amber blocks, holding the tight corridor with ${Math.ceil(state.integrity / MAELSTROM_DRIP_DAMAGE)} hull pip${Math.ceil(state.integrity / MAELSTROM_DRIP_DAMAGE) === 1 ? "" : "s"} left.`;
+    dialogInstructions.innerHTML =
+      "<li>Phase 29 — Fossil Maelstrom complete. The finale awaits!</li><li>Replay Phase 29 to master the dual-scale maelstrom.</li>";
   }
   dialogAction.textContent = state.phaseIndex < PHASES.length - 1
     ? `Continue to Phase ${PHASES[state.phaseIndex + 1].number}`
@@ -2731,6 +2889,7 @@ function showTutorial() {
   state.lastInversionActivationAt = 0;
   state.lastInversionUpdateAt = 0;
   state.inversionFlipFlashUntil = 0;
+  state.maelstromBlocksCreated = 0;
   state.integrity = 100;
   state.nodeLatched = false;
   state.nodeLocks = 0;
@@ -2766,7 +2925,7 @@ function showTutorial() {
     state.traceByScale = [];
     state.coverage = state.splitCoverage[0];
     state.trace = state.splitTrace[0];
-  } else if ([3, 7, 10].includes(phase.number)) {
+  } else if ([3, 7, 10, 29].includes(phase.number)) {
     state.coverageByScale = SCALE_MULTIPLIERS.map(() => freshCoverage());
     state.traceByScale = SCALE_MULTIPLIERS.map(() => []);
     state.coverage = state.coverageByScale[state.scaleIndex];
@@ -2908,6 +3067,11 @@ function showTutorial() {
       "Rapid activations are required to keep the core stable, making third-activation reversals hard to ignore. Read both moving drip trajectories and belt flips together to lock all five wall checkpoints.";
     dialogInstructions.innerHTML =
       "<li><strong>Rapid cadence:</strong> activate at least once every 2.8 seconds or core integrity drains; completing requires at least 6 activations (2 reversals).</li><li><strong>Coupled trajectories:</strong> Track A and Track B sweep in opposite directions and instantly reverse whenever the third activation flips both belts.</li><li><strong>Ordered checkpoints:</strong> lock checkpoints 1–5 on the giant wall and close the loop without losing the run.</li>";
+  } else if (phase.number === 29) {
+    dialogCopy.textContent =
+      "High-speed moving drips, lingering amber blocks, and tight tolerances guard the final compound blueprint. Chain Zone A/B scale swaps and third-activation conveyor reversals with precision.";
+    dialogInstructions.innerHTML =
+      "<li><strong>Compound dual-scale:</strong> trace Zone A (lower wing) at 1.5× and press T at the shared hub for Zone B (upper wing) at 2.5×.</li><li><strong>Lingering blocks:</strong> fast drifting drips harden into 8.5 s blocks; swap zones to stay productive while waiting.</li><li><strong>Reversal thaw:</strong> every third activation flips both conveyors, reverses drip drift, and shaves 3.0 s off every lingering block.</li>";
   } else if (phase.number === 8) {
     dialogCopy.textContent =
       "Follow the tight projected corridor one short activation burst at a time. Release at every corner before starting the next segment.";
@@ -2919,7 +3083,7 @@ function showTutorial() {
     dialogInstructions.innerHTML =
       "<li>Checkpoints must be reached in order; the tension meter drains while the stylus is back in the corridor.</li><li>Hold an activation away from the path too long and tension maxes out, ending the phase.</li><li>Both adjacent conveyors alternate direction every third activation.</li>";
   }
-  scaleToggle.hidden = ![3, 7, 10].includes(phase.number);
+  scaleToggle.hidden = ![3, 7, 10, 29].includes(phase.number);
   nodeToggle.hidden = ![6, 16].includes(phase.number);
   updateScaleControl();
   updateNodeControl();
@@ -2930,7 +3094,7 @@ function showTutorial() {
 
 function updateScaleControl() {
   const multiplier = currentScale();
-  if ([7, 10].includes(currentPhase().number)) {
+  if ([7, 10, 29].includes(currentPhase().number)) {
     const zoneName = state.scaleIndex === 0 ? "A" : "B";
     scaleToggle.textContent = `Zone ${zoneName} · ${multiplier.toFixed(1)}× · T to swap`;
     scaleToggle.setAttribute("aria-label", `Zone ${zoneName} active at ${multiplier.toFixed(1)} times. Activate to switch zones.`);
@@ -2942,7 +3106,7 @@ function updateScaleControl() {
 
 function toggleScale() {
   const phase = currentPhase();
-  if (![3, 7, 10].includes(phase.number) || state.won) return;
+  if (![3, 7, 10, 29].includes(phase.number) || state.won) return;
   state.scaleIndex = (state.scaleIndex + 1) % SCALE_MULTIPLIERS.length;
   state.scaleChanged = true;
   state.coverage = state.coverageByScale[state.scaleIndex];
@@ -2956,6 +3120,8 @@ function toggleScale() {
       ? `Zone ${state.scaleIndex === 0 ? "A" : "B"} active at ${currentScale().toFixed(1)}×. Keep tracing steadily.`
       : phase.number === 10
         ? `Zone ${state.scaleIndex === 0 ? "A" : "B"} active at ${currentScale().toFixed(1)}×. Continue the seal trace.`
+      : phase.number === 29
+        ? `Zone ${state.scaleIndex === 0 ? "A" : "B"} active at ${currentScale().toFixed(1)}×. Mind the lingering blocks and fast drips.`
       : `Scale set to ${currentScale().toFixed(1)}×. Keep the wall stylus inside the cavern bounds.`,
   );
   if (state.active) samplePointer();
@@ -3047,6 +3213,9 @@ function lockTutorial() {
     state.lastInversionActivationAt = now;
     state.lastInversionUpdateAt = now;
   }
+  if (phase.number === 29) {
+    state.nextDripAt = performance.now() + MAELSTROM_FIRST_DRIP_MS;
+  }
   setStatus(
     phase.number === 1
       ? "Tutorial locked. Trace the straight blueprint line onto the wall."
@@ -3100,6 +3269,8 @@ function lockTutorial() {
                                           ? "Amber Cascade · trace the spiral · ride reversal beats to clear patches & restore stability"
                                         : phase.number === 28
                                           ? "Inversion Core · rapid activations · read both trajectories & belt flips together"
+                                        : phase.number === 29
+                                          ? "Fossil Maelstrom · Zone A 1.5× / Zone B 2.5× · fast drips & lingering blocks"
                                           : "Trace all five checkpoints through the narrow corridor; plan around long-lived crusts and the third-activation reversal.",
   );
 }
@@ -3303,6 +3474,8 @@ function drawBlueprint() {
             ? "AMBER CASCADE · SPIRAL BLUEPRINT"
           : phase.number === 28
             ? "INVERSION CORE · RAPID PULSE CHECKPOINTS"
+          : phase.number === 29
+            ? "FOSSIL MAELSTROM · COMPOUND DUAL-SCALE"
         : "MINIATURE BLUEPRINT",
     74,
     235,
@@ -3343,7 +3516,7 @@ function drawBlueprint() {
       drawPolyline(miniPath);
       context.stroke();
     });
-  } else if ([7, 10].includes(phase.number)) {
+  } else if ([7, 10, 29].includes(phase.number)) {
     for (let index = 0; index < phase.scaleZoneSequence.length; index += 1) {
       context.strokeStyle = phase.scaleZoneSequence[index] === 0
         ? "rgba(136, 213, 229, 0.9)"
@@ -3511,6 +3684,14 @@ function drawBlueprint() {
       timeLeft < 0.9 && state.tutorialLocked ? "#ff8759" : "#edc27c",
       9,
     );
+  } else if (phase.number === 29) {
+    label(
+      `ZONE ${state.scaleIndex === 0 ? "A (1.5×)" : "B (2.5×)"} · BLOCKS ${state.resinBlocks.length}/${MAELSTROM_MAX_BLOCKS} · T TO SWAP`,
+      75,
+      462,
+      "#edc27c",
+      9,
+    );
   }
   label(
     phase.number === 1
@@ -3565,6 +3746,8 @@ function drawBlueprint() {
                             ? "SPIRAL TRACE · RIDE REVERSALS TO CLEAR PATCHES"
                           : phase.number === 28
                             ? `CORE CHECKPOINTS ${state.checkpointIndex}/5 · RAPID ACTIVATIONS`
+                          : phase.number === 29
+                            ? "ZONE A 1.5× · ZONE B 2.5× · SWAP AT HUB (T)"
                       : `CHECKPOINTS ${state.checkpointIndex}/6 · RECOVER WALL OVERSHOOTS`,
     74,
     496,
@@ -3575,6 +3758,52 @@ function drawBlueprint() {
 
 function drawResinTelegraphs() {
   const phase = currentPhase();
+  if (phase.number === 29) {
+    const driftDirection = state.beltReversed ? -1 : 1;
+    context.save();
+    for (let lane = 0; lane < MAELSTROM_LANES.length; lane += 1) {
+      const startX = MAELSTROM_LANES[lane];
+      const active = state.resinDrips.some((d) => d.lane === lane);
+      context.strokeStyle = active
+        ? "rgba(255, 160, 72, 0.94)"
+        : "rgba(223, 166, 91, 0.34)";
+      context.shadowColor = active ? "rgba(255, 140, 56, 0.8)" : "transparent";
+      context.shadowBlur = active ? 14 : 0;
+      context.lineWidth = active ? 2.5 : 1.5;
+      context.setLineDash([4, 6]);
+      context.beginPath();
+      context.moveTo(startX, 196);
+      context.lineTo(
+        clamp(startX + driftDirection * 120, CAVERN_BOUNDS.left + 12, CAVERN_BOUNDS.right - 12),
+        516,
+      );
+      context.stroke();
+      context.setLineDash([]);
+    }
+    for (const drip of state.resinDrips) {
+      context.strokeStyle = "rgba(255, 162, 74, 0.55)";
+      context.lineWidth = drip.falling ? 5 : 2;
+      context.beginPath();
+      context.moveTo(drip.startX, 196);
+      context.lineTo(drip.x, drip.y - 6);
+      context.stroke();
+      context.fillStyle = drip.falling ? "#ff8b40" : "#d8953c";
+      context.shadowColor = "#ff7d30";
+      context.shadowBlur = drip.falling ? 18 : 10;
+      context.beginPath();
+      context.arc(drip.x, drip.y, drip.falling ? 10 : 7, 0, Math.PI * 2);
+      context.fill();
+    }
+    context.restore();
+    label(
+      `FOSSIL MAELSTROM · FAST DRIFT ${driftDirection > 0 ? "→" : "←"} · 3RD FLIP THAWS -3s`,
+      695,
+      192,
+      "#ffb274",
+      10,
+    );
+    return;
+  }
   if (phase.number === 28) {
     const now = performance.now();
     const dir = state.beltReversed ? -1 : 1;
@@ -4665,7 +4894,7 @@ function drawWall() {
     ? phase.inputPaths.map((miniPath) =>
         miniPath.map((point) => project(point, currentScale(), pivot)),
       )
-    : [7, 10].includes(phase.number)
+    : [7, 10, 29].includes(phase.number)
     ? [
         phase.inputPath.slice(0, 5).map((point) =>
           project(point, SCALE_MULTIPLIERS[0], currentPivot(SCALE_MULTIPLIERS[0])),
@@ -4753,7 +4982,7 @@ function drawWall() {
     context.stroke();
   } else {
     wallPaths.forEach((wallPath, index) => {
-      context.strokeStyle = [7, 10].includes(phase.number)
+      context.strokeStyle = [7, 10, 29].includes(phase.number)
         ? index === 0 ? "rgba(136, 213, 229, 0.12)" : "rgba(255, 191, 88, 0.12)"
         : phase.number === 18
           ? index === state.splitPathIndex ? "rgba(136, 213, 229, 0.18)" : "rgba(255, 191, 88, 0.07)"
@@ -4764,7 +4993,7 @@ function drawWall() {
       drawPolyline(wallPath);
       context.stroke();
       context.setLineDash([8, 9]);
-      context.strokeStyle = [7, 10].includes(phase.number)
+      context.strokeStyle = [7, 10, 29].includes(phase.number)
         ? index === 0 ? "rgba(136, 213, 229, 0.68)" : "rgba(255, 191, 88, 0.68)"
         : phase.number === 18
           ? index === state.splitPathIndex ? "rgba(136, 213, 229, 0.9)" : "rgba(255, 191, 88, 0.42)"
@@ -4792,6 +5021,9 @@ function drawWall() {
   }
   if (phase.number === 26) {
     drawCorridorWalls(path, phase.wallTolerance, "rgba(131, 218, 204, 0.85)");
+  }
+  if (phase.number === 29) {
+    drawCorridorWalls(path, phase.wallTolerance, "rgba(255, 138, 78, 0.9)");
   }
   context.restore();
 
@@ -4867,18 +5099,20 @@ function drawWall() {
                                                             ? `AMBER CASCADE · ${Math.ceil(state.integrity)}% INTEGRITY · ${state.cascadeWavesCleared} WAVE${state.cascadeWavesCleared === 1 ? "" : "S"} CLEARED`
                                                           : phase.number === 28
                                                             ? `INVERSION CORE · CP ${state.checkpointIndex}/5 · ${Math.ceil(state.integrity)}% INTEGRITY`
+                                                          : phase.number === 29
+                                                            ? `FOSSIL MAELSTROM · ZONE ${state.scaleIndex === 0 ? "A" : "B"} · ${Math.ceil(state.integrity / MAELSTROM_DRIP_DAMAGE)}/4 PIPS`
                     : phase.number === 8
                       ? "NARROW CORRIDOR · RELEASE AT EACH CORNER"
                       : `CHECKPOINTS ${state.checkpointIndex}/6 · TENSION ${Math.round(state.tension)}%`,
     672,
-    [21, 22, 23, 24, 26, 27, 28].includes(phase.number) ? 514 : 496,
+    [21, 22, 23, 24, 26, 27, 28, 29].includes(phase.number) ? 514 : 496,
     "#d8c28f",
     11,
   );
 
   const traces = phase.number === 18
     ? state.splitTrace
-    : [7, 10].includes(phase.number)
+    : [7, 10, 29].includes(phase.number)
       ? state.traceByScale
       : [state.trace];
   traces.forEach((trace, traceIndex) => {
@@ -4888,13 +5122,13 @@ function drawWall() {
     context.lineJoin = "round";
     context.shadowColor = phase.number === 18
       ? traceIndex === 0 ? "#96e2e8" : "#ffbf58"
-      : [7, 10].includes(phase.number) && traceIndex === 1
+      : [7, 10, 29].includes(phase.number) && traceIndex === 1
         ? "#96e2e8"
         : "#ffbd4d";
     context.shadowBlur = 17;
     context.strokeStyle = phase.number === 18
       ? traceIndex === 0 ? "#96e2e8" : "#ffbf58"
-      : [7, 10].includes(phase.number) && traceIndex === 1
+      : [7, 10, 29].includes(phase.number) && traceIndex === 1
         ? "#96e2e8"
         : "#ffbf58";
     context.lineWidth = 8;
@@ -4926,7 +5160,7 @@ function drawWall() {
       8,
     );
   }
-  if ([13, 16, 18, 19, 22, 27].includes(phase.number)) {
+  if ([13, 16, 18, 19, 22, 27, 29].includes(phase.number)) {
     const now = performance.now();
     for (const block of state.resinBlocks) {
       const secondsLeft = Math.ceil(Math.max(0, block.thawsAt - now) / 1000);
@@ -5024,7 +5258,7 @@ function drawLinkage() {
       ? "#e1a8ff"
     : phase.number === 9 && state.overshooting
       ? "#ff6258"
-    : [7, 10].includes(phase.number) && state.scaleIndex === 1
+    : [7, 10, 29].includes(phase.number) && state.scaleIndex === 1
       ? "#ffbf58"
       : "#96e2e8";
   node(state.pointer.x, state.pointer.y, pointerColor, state.active ? 12 : 10);
@@ -5050,7 +5284,7 @@ function drawLinkage() {
       pointerColor,
       10,
     );
-  } else if ([7, 10].includes(phase.number)) {
+  } else if ([7, 10, 29].includes(phase.number)) {
     label(
       `ZONE ${state.scaleIndex === 0 ? "A" : "B"}`,
       state.pointer.x + 15,
@@ -5084,7 +5318,7 @@ function drawLinkage() {
           ? "DRIFTING PIVOT"
           : phase.number === 6
             ? "FOSSILIZED PIVOT"
-            : [7, 10].includes(phase.number)
+            : [7, 10, 29].includes(phase.number)
               ? `ZONE ${state.scaleIndex === 0 ? "A" : "B"} PIVOT`
             : phase.number === 9
               ? "TENSION LINKAGE"
@@ -5097,7 +5331,7 @@ function drawLinkage() {
   label(
     phase.number === 6
       ? `NODE ${state.activeNode === 0 ? "A" : "B"} ACTIVE · N TO SWAP`
-      : [7, 10].includes(phase.number)
+      : [7, 10, 29].includes(phase.number)
         ? `ZONE ${state.scaleIndex === 0 ? "A" : "B"} · ${currentScale().toFixed(1)}× · T TO SWAP`
         : phase.number === 9
           ? `TENSION ${Math.round(state.tension)}% · RECOVER OVERSHOOTS`
@@ -5189,7 +5423,7 @@ function drawActivationPips() {
 
 function drawConveyor() {
   const direction = state.beltReversed ? -1 : 1;
-  if ([3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27, 28].includes(currentPhase().number)) {
+  if ([3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27, 28, 29].includes(currentPhase().number)) {
     drawActivationPips();
     drawBelt(680, 572, 210, direction, `BELT A · ${direction > 0 ? "→" : "←"}`);
     drawBelt(912, 572, 210, -direction, `BELT B · ${direction > 0 ? "←" : "→"}`);
@@ -5243,6 +5477,8 @@ function drawHud() {
                         ? "CAVERN INTEGRITY LOST"
                       : phase.number === 28
                         ? "CORE DESTABILIZED"
+                      : phase.number === 29
+                        ? "MAELSTROM HULL BREACH"
           : "LINKAGE OVERLOAD"
       : state.won
         ? "TRACE COMPLETE"
@@ -5298,7 +5534,9 @@ function drawHud() {
                                                       ? "MICRO-ADJUST THE RAZOR SCALE"
                                                       : phase.number === 27
                                                         ? "RIDE THE AMBER CASCADE"
-                                                        : "STABILIZE THE INVERSION CORE",
+                                                        : phase.number === 28
+                                                          ? "STABILIZE THE INVERSION CORE"
+                                                          : "CONQUER THE FOSSIL MAELSTROM",
     72,
     99,
   );
@@ -5338,6 +5576,8 @@ function drawHud() {
             ? `WAVE ${state.cascadeWavesCleared} CLEARED · PATCHES ${state.resinBlocks.length}/${CASCADE_MAX_PATCHES} · REVERSAL IN ${next}`
           : phase.number === 28
             ? `CP ${state.checkpointIndex}/5 · ACT ${state.activations}/6+ · FLIP IN ${next}`
+          : phase.number === 29
+            ? `ZONE ${state.scaleIndex === 0 ? "A 1.5×" : "B 2.5×"} · BLOCKS ${state.resinBlocks.length}/${MAELSTROM_MAX_BLOCKS} · FLIP IN ${next}`
         : phase.number === 19
           ? `SEAL CHECKPOINT ${state.checkpointIndex}/5 · REVERSAL IN ${next}`
       : state.tutorialLocked
@@ -5360,7 +5600,7 @@ function drawHud() {
     context.roundRect(922, 154, 192 * (state.tension / 100), 8, 4);
     context.fill();
   }
-  if ([12, 14, 17, 20, 21, 22, 23, 24, 26, 27, 28].includes(phase.number)) {
+  if ([12, 14, 17, 20, 21, 22, 23, 24, 26, 27, 28, 29].includes(phase.number)) {
     const integrityColor = state.integrity <= 35 ? "#ff6258" : "#f3bd61";
     label(
       phase.number === 12
@@ -5381,6 +5621,8 @@ function drawHud() {
               ? `CAVERN INTEGRITY ${Math.ceil(state.integrity)}%`
             : phase.number === 28
               ? `CORE ${Math.ceil(state.integrity)}% · ${Math.ceil(state.integrity / INVERSION_DRIP_DAMAGE)}/4 PIPS`
+            : phase.number === 29
+              ? `HULL ${state.integrity}% · ${Math.ceil(state.integrity / MAELSTROM_DRIP_DAMAGE)}/4 PIPS`
           : `HULL INTEGRITY ${state.integrity}%`,
       922,
       145,
@@ -5458,6 +5700,8 @@ function drawHud() {
                                           ? "Staggered cascade over spiral · keep tracing to hold integrity · third flip clears a patch (+10%)"
                                         : phase.number === 28
                                           ? "Rapid activations (<2.8s) · both drip tracks flip on every 3rd activation · lock all 5 checkpoints"
+                                        : phase.number === 29
+                                          ? "Chain Zone A/B swaps (T) · fast drifting drips · lingering blocks thaw -3s on 3rd flip"
                                           : "Trace checkpoints in order · narrow projected corridor · slow-cure blocks last 9.5s",
     72,
     642,
@@ -5480,6 +5724,7 @@ function render() {
   updateRazorDrips();
   updateAmberCascade();
   updateInversionCore();
+  updateFossilMaelstrom();
   drawBackground();
   drawBlueprint();
   drawWall();
@@ -5522,7 +5767,7 @@ window.addEventListener("keydown", (event) => {
 
   if (
     event.key.toLowerCase() === "t" &&
-    [3, 7, 10].includes(currentPhase().number) &&
+    [3, 7, 10, 29].includes(currentPhase().number) &&
     !state.won &&
     !state.lost
   ) {
