@@ -62,10 +62,27 @@ const PHASES = [
     wallTolerance: 36,
     completionThreshold: 0.9,
   },
+  {
+    number: 4,
+    name: "Pivot Drift",
+    inputPath: [
+      { x: 280, y: 400 },
+      { x: 315, y: 389 },
+      { x: 350, y: 378 },
+      { x: 385, y: 367 },
+      { x: 415, y: 358 },
+    ],
+    inputTolerance: 11,
+    wallTolerance: 22,
+    checkpointRadius: 12,
+    completionThreshold: 0.88,
+  },
 ];
 
 const state = {
   phaseIndex: 0,
+  checkpointIndex: 0,
+  driftEpoch: 0,
   scaleIndex: 0,
   scaleChanged: false,
   tutorialLocked: false,
@@ -92,6 +109,15 @@ function currentScale() {
   return currentPhase().number === 3 ? SCALE_MULTIPLIERS[state.scaleIndex] : SCALE;
 }
 
+function currentPivot() {
+  if (currentPhase().number !== 4) return { x: PIVOT_X, y: PIVOT_Y };
+  const elapsed = (performance.now() - state.driftEpoch) / 1000;
+  return {
+    x: PIVOT_X + Math.sin(elapsed * 0.65) * 8,
+    y: PIVOT_Y + Math.cos(elapsed * 0.48) * 5,
+  };
+}
+
 function setStatus(message) {
   statusText.textContent = message;
 }
@@ -108,10 +134,10 @@ function toCanvasPoint(event) {
   };
 }
 
-function project(point, scale = currentScale()) {
+function project(point, scale = currentScale(), pivot = currentPivot()) {
   return {
-    x: PIVOT_X - scale * (point.x - PIVOT_X),
-    y: PIVOT_Y - scale * (point.y - PIVOT_Y),
+    x: pivot.x - scale * (point.x - pivot.x),
+    y: pivot.y - scale * (point.y - pivot.y),
   };
 }
 
@@ -157,6 +183,12 @@ function segmentProgress(segment) {
 
 function phaseComplete() {
   const phase = currentPhase();
+  if (phase.number === 4) {
+    return (
+      state.checkpointIndex === phase.inputPath.length - 2 &&
+      state.coverage.every((segment) => segmentProgress(segment) >= phase.completionThreshold)
+    );
+  }
   if (phase.number !== 3) return progress() >= phase.completionThreshold;
   return state.scaleChanged && state.coverageByScale.some((scaleCoverage) =>
     scaleCoverage.every((segment) => segmentProgress(segment) >= phase.completionThreshold),
@@ -170,11 +202,36 @@ function setCoverage(segmentIndex, t1, t2) {
 }
 
 function samplePointer() {
+  const phase = currentPhase();
   const nearest = nearestPathSegment(state.pointer);
-  if (nearest.distance > currentPhase().inputTolerance) {
+  if (nearest.distance > phase.inputTolerance) {
     state.previousSample = null;
     state.traceBreak = true;
     return;
+  }
+
+  if (phase.number === 4) {
+    const checkpointCount = phase.inputPath.length - 2;
+    const checkpoint = state.checkpointIndex < checkpointCount
+      ? phase.inputPath[state.checkpointIndex + 1]
+      : null;
+    if (
+      checkpoint &&
+      Math.hypot(state.pointer.x - checkpoint.x, state.pointer.y - checkpoint.y) <= phase.checkpointRadius
+    ) {
+      state.checkpointIndex += 1;
+      setStatus(
+        state.checkpointIndex === checkpointCount
+          ? "All checkpoints matched. The final wall stroke is unlocked."
+          : `Checkpoint ${state.checkpointIndex} matched. Feather toward checkpoint ${state.checkpointIndex + 1}.`,
+      );
+    }
+    if (nearest.segment > state.checkpointIndex) {
+      state.previousSample = null;
+      state.traceBreak = true;
+      setStatus(`Match checkpoint ${state.checkpointIndex + 1} before tracing the next segment.`);
+      return;
+    }
   }
 
   const output = project(state.pointer);
@@ -259,16 +316,22 @@ function finishPhase() {
       "You followed both projection rays and traced the L-shaped blueprint across the wall.";
     dialogInstructions.innerHTML =
       "<li>Continue to dual ratios for the two-scale tracing challenge.</li><li>Or restart Phase 2 to practice the hinge trace again.</li>";
-  } else {
+  } else if (phase.number === 3) {
     dialogTitle.textContent = "Dual ratios mastered";
     dialogCopy.textContent =
       "You switched scale ratios, traced both arms of the V, and kept the stylus inside the cavern bounds.";
     dialogInstructions.innerHTML =
-      "<li>All three phases are complete.</li><li>Restart Phase 3 to practice the dual-ratio trace again.</li>";
+      "<li>Continue to pivot drift for the checkpoint tracing challenge.</li><li>Or restart Phase 3 to practice the dual-ratio trace again.</li>";
+  } else {
+    dialogTitle.textContent = "Pivot stabilized";
+    dialogCopy.textContent =
+      "You feathered the drifting pivot, matched every checkpoint in order, and unlocked the final wall stroke.";
+    dialogInstructions.innerHTML =
+      "<li>All four warm-up phases are complete.</li><li>Restart Phase 4 to practice the drifting pivot again.</li>";
   }
   dialogAction.textContent = phase.number < PHASES.length
     ? `Continue to Phase ${phase.number + 1}`
-    : "Replay Phase 3";
+    : `Replay Phase ${phase.number}`;
   overlay.hidden = false;
   setStatus(`Blueprint complete. Phase ${phase.number} cleared!`);
 }
@@ -284,6 +347,8 @@ function showTutorial() {
   state.activationPips = 0;
   state.scaleIndex = 0;
   state.scaleChanged = false;
+  state.checkpointIndex = 0;
+  state.driftEpoch = performance.now();
   state.overshooting = false;
   state.pointer = { ...phase.inputPath[0] };
   const freshCoverage = () =>
@@ -314,11 +379,16 @@ function showTutorial() {
       "Calibrate the two-node hinge by tracing an L-shaped blueprint. Follow the two faint projection rays and keep the wall stylus inside their wide tolerance.";
     dialogInstructions.innerHTML =
       "<li><strong>Mouse:</strong> click and drag around both sides of the L.</li><li><strong>Keyboard:</strong> hold Space and use the arrow keys.</li><li>The wide tolerance helps you stay inside the faint wall projection rays.</li>";
-  } else {
+  } else if (phase.number === 3) {
     dialogCopy.textContent =
       "Toggle between 1.5× and 2.5×, then trace both arms of the V without letting the wall stylus cross the cavern bounds.";
     dialogInstructions.innerHTML =
       "<li><strong>Scale:</strong> use the scale button or press T to switch ratios.</li><li><strong>Trace:</strong> drag both V arms at one selected ratio; Space + arrows also works.</li><li>Three activation pips fill before both adjacent belts reverse.</li>";
+  } else {
+    dialogCopy.textContent =
+      "Follow the shallow diagonal while the hinge drifts. Feather your input, match each checkpoint in order, then trace the final wall stroke.";
+    dialogInstructions.innerHTML =
+      "<li><strong>Mouse:</strong> drag slowly along the diagonal.</li><li><strong>Keyboard:</strong> hold Space and use arrows for small 2-pixel steps.</li><li>Match all three checkpoints to unlock the final stroke. Belts flip harmlessly; no drips are active.</li>";
   }
   scaleToggle.hidden = phase.number !== 3;
   updateScaleControl();
@@ -357,7 +427,9 @@ function lockTutorial() {
       ? "Tutorial locked. Trace the straight blueprint line onto the wall."
       : phase.number === 2
         ? "Hinge locked. Follow both L-shaped projection rays across the wall."
-        : "Dual ratios locked. Toggle a scale, then trace both V-shaped arms inside the wall bounds.",
+        : phase.number === 3
+          ? "Dual ratios locked. Toggle a scale, then trace both V-shaped arms inside the wall bounds."
+          : "Pivot drifting. Match checkpoints 1, 2, and 3 in order to unlock the final wall stroke.",
   );
 }
 
@@ -504,18 +576,42 @@ function drawBlueprint() {
   context.stroke();
   context.restore();
 
-  path.forEach((point, index) => {
-    context.fillStyle = index === 1 && path.length > 2 ? "#f3bd61" : "#c3edf0";
-    context.beginPath();
-    context.arc(point.x, point.y, index === 1 && path.length > 2 ? 6 : 7, 0, Math.PI * 2);
-    context.fill();
-  });
+  if (phase.number === 4) {
+    path.slice(1, -1).forEach((point, index) => {
+      const matched = index < state.checkpointIndex;
+      context.fillStyle = matched ? "#f3bd61" : "#172522";
+      context.strokeStyle = matched ? "#ffe0a0" : "#a9c9bd";
+      context.lineWidth = 2;
+      context.beginPath();
+      context.arc(point.x, point.y, 11, 0, Math.PI * 2);
+      context.fill();
+      context.stroke();
+      context.fillStyle = matched ? "#281d0f" : "#d8ece1";
+      context.font = '700 11px "DM Mono", Consolas, monospace';
+      context.fillText(String(index + 1), point.x - 3.5, point.y + 4);
+    });
+    for (const point of [path[0], path[path.length - 1]]) {
+      context.fillStyle = "#c3edf0";
+      context.beginPath();
+      context.arc(point.x, point.y, 6, 0, Math.PI * 2);
+      context.fill();
+    }
+  } else {
+    path.forEach((point, index) => {
+      context.fillStyle = index === 1 && path.length > 2 ? "#f3bd61" : "#c3edf0";
+      context.beginPath();
+      context.arc(point.x, point.y, index === 1 && path.length > 2 ? 6 : 7, 0, Math.PI * 2);
+      context.fill();
+    });
+  }
   label(
     phase.number === 1
       ? "TRACE THIS LINE"
       : phase.number === 2
         ? "FOLLOW BOTH L-SEGMENTS"
-        : "FOLLOW BOTH V-ARMS",
+        : phase.number === 3
+          ? "FOLLOW BOTH V-ARMS"
+          : `CHECKPOINTS ${state.checkpointIndex}/3 · FEATHER STEADILY`,
     74,
     496,
     "#88b9c0",
@@ -525,7 +621,8 @@ function drawBlueprint() {
 
 function drawWall() {
   const phase = currentPhase();
-  const path = phase.inputPath.map((point) => project(point));
+  const pivot = currentPivot();
+  const path = phase.inputPath.map((point) => project(point, currentScale(), pivot));
   drawPanel(646, 202, 500, 326, "rgba(63, 55, 39, 0.78)", "rgba(243, 183, 79, 0.42)");
   context.save();
   context.beginPath();
@@ -569,15 +666,35 @@ function drawWall() {
   context.save();
   context.lineCap = "round";
   context.lineJoin = "round";
-  context.strokeStyle = "rgba(255, 219, 143, 0.09)";
-  context.lineWidth = phase.wallTolerance * 2;
-  drawPolyline(path);
-  context.stroke();
-  context.setLineDash([8, 9]);
-  context.strokeStyle = "rgba(255, 219, 143, 0.64)";
-  context.lineWidth = 4;
-  drawPolyline(path);
-  context.stroke();
+  if (phase.number === 4) {
+    context.strokeStyle = "rgba(255, 219, 143, 0.1)";
+    context.lineWidth = phase.wallTolerance * 2;
+    drawPolyline(path.slice(0, -1));
+    context.stroke();
+    context.strokeStyle = state.checkpointIndex === 3
+      ? "rgba(255, 219, 143, 0.22)"
+      : "rgba(151, 135, 112, 0.12)";
+    context.lineWidth = state.checkpointIndex === 3 ? phase.wallTolerance * 2 : 10;
+    drawPolyline(path.slice(-2));
+    context.stroke();
+    context.setLineDash([8, 9]);
+    context.strokeStyle = state.checkpointIndex === 3
+      ? "rgba(255, 219, 143, 0.78)"
+      : "rgba(161, 145, 120, 0.38)";
+    context.lineWidth = 4;
+    drawPolyline(path.slice(-2));
+    context.stroke();
+  } else {
+    context.strokeStyle = "rgba(255, 219, 143, 0.09)";
+    context.lineWidth = phase.wallTolerance * 2;
+    drawPolyline(path);
+    context.stroke();
+    context.setLineDash([8, 9]);
+    context.strokeStyle = "rgba(255, 219, 143, 0.64)";
+    context.lineWidth = 4;
+    drawPolyline(path);
+    context.stroke();
+  }
   context.restore();
 
   context.fillStyle = "rgba(255, 219, 143, 0.84)";
@@ -591,7 +708,11 @@ function drawWall() {
       ? "PROJECTED BLUEPRINT"
       : phase.number === 2
         ? "FAINT RAYS · KEEP STYLUS INSIDE"
-        : "V RAYS · STAY INSIDE CAVERN BOUNDS",
+        : phase.number === 3
+          ? "V RAYS · STAY INSIDE CAVERN BOUNDS"
+          : state.checkpointIndex === 3
+            ? "FINAL WALL STROKE UNLOCKED"
+            : `CHECKPOINTS ${state.checkpointIndex}/3 · FINAL STROKE LOCKED`,
     672,
     496,
     "#d8c28f",
@@ -635,8 +756,9 @@ function label(text, x, y, color, size) {
 }
 
 function drawLinkage() {
-  const output = project(state.pointer);
   const phase = currentPhase();
+  const pivot = currentPivot();
+  const output = project(state.pointer, currentScale(), pivot);
   context.save();
   context.lineCap = "round";
   context.shadowColor = "rgba(255, 190, 82, 0.7)";
@@ -644,9 +766,9 @@ function drawLinkage() {
   context.strokeStyle = "rgba(230, 171, 75, 0.78)";
   context.lineWidth = 9;
   context.beginPath();
-  context.moveTo(PIVOT_X, PIVOT_Y);
+  context.moveTo(pivot.x, pivot.y);
   context.lineTo(state.pointer.x, state.pointer.y);
-  context.moveTo(PIVOT_X, PIVOT_Y);
+  context.moveTo(pivot.x, pivot.y);
   context.lineTo(output.x, output.y);
   context.stroke();
   context.restore();
@@ -667,19 +789,25 @@ function drawLinkage() {
 
   context.fillStyle = "#f4bd61";
   context.beginPath();
-  context.arc(PIVOT_X, PIVOT_Y, 16, 0, Math.PI * 2);
+  context.arc(pivot.x, pivot.y, 16, 0, Math.PI * 2);
   context.fill();
   context.fillStyle = "#513512";
   context.beginPath();
-  context.arc(PIVOT_X, PIVOT_Y, 6, 0, Math.PI * 2);
+  context.arc(pivot.x, pivot.y, 6, 0, Math.PI * 2);
   context.fill();
 
   node(state.pointer.x, state.pointer.y, "#96e2e8", state.active ? 12 : 10);
   node(output.x, output.y, "#ffe09b", state.active ? 13 : 11);
   label(
-    phase.number === 2 ? "HINGE PIVOT" : phase.number === 3 ? "DUAL-RATIO PIVOT" : "FIXED PIVOT",
-    PIVOT_X - 43,
-    405,
+    phase.number === 2
+      ? "HINGE PIVOT"
+      : phase.number === 3
+        ? "DUAL-RATIO PIVOT"
+        : phase.number === 4
+          ? "DRIFTING PIVOT"
+          : "FIXED PIVOT",
+    pivot.x - 43,
+    pivot.y + 45,
     "#efd49c",
     11,
   );
@@ -781,7 +909,9 @@ function drawHud() {
         ? "TRACE THE WALL LINE"
         : phase.number === 2
           ? "TRACE THE L-SHAPE"
-          : "TRACE THE V-SHAPE",
+          : phase.number === 3
+            ? "TRACE THE V-SHAPE"
+            : "MATCH CHECKPOINTS",
     72,
     99,
   );
@@ -823,7 +953,9 @@ function drawHud() {
         ? "Drag along the miniature line · Space + arrows also works · R restarts"
         : phase.number === 2
           ? "Keep the stylus inside the faint rays · trace both segments · R restarts"
-          : "Switch ratios, then trace both V-arms at one scale · stay inside bounds",
+          : phase.number === 3
+            ? "Switch ratios, then trace both V-arms at one scale · stay inside bounds"
+            : "Feather 2 px at a time · match checkpoints in order · finish the wall stroke",
     72,
     642,
   );
@@ -872,11 +1004,12 @@ window.addEventListener("keydown", (event) => {
   }
 
   if (!state.tutorialLocked || state.won) return;
+  const step = currentPhase().number === 4 ? 2 : 5;
   const moves = {
-    ArrowLeft: [-5, 0],
-    ArrowRight: [5, 0],
-    ArrowUp: [0, -5],
-    ArrowDown: [0, 5],
+    ArrowLeft: [-step, 0],
+    ArrowRight: [step, 0],
+    ArrowUp: [0, -step],
+    ArrowDown: [0, step],
   };
 
   if (event.code === "Space") {
