@@ -139,6 +139,27 @@ const RAZOR_WAVE_PAIRS = [
   [0, 2],
   [1, 3],
 ];
+const CASCADE_FIRST_WAVE_MS = 1350;
+const CASCADE_DRIP_WARNING_MS = 750;
+const CASCADE_DRIP_STAGGER_MS = 450;
+const CASCADE_WAVE_INTERVAL_MS = 4800;
+const CASCADE_DRIP_SPEED = 118;
+const CASCADE_DRIFT_SPEED = 24;
+const CASCADE_DRIP_DAMAGE = 15;
+const CASCADE_PATCH_DURATION_MS = 4800;
+const CASCADE_PATCH_RADIUS = 22;
+const CASCADE_MAX_PATCHES = 2;
+const CASCADE_STALL_GRACE_MS = 1800;
+const CASCADE_DRAIN_PER_SECOND = 6;
+const CASCADE_REVERSAL_GUARD_MS = 1400;
+const CASCADE_REVERSAL_INTEGRITY_GAIN = 10;
+const CASCADE_LANES = [760, 845, 930, 1015];
+const CASCADE_PATCH_SITES = [
+  { edge: "outer top", x: 875, y: 264 },
+  { edge: "mid right", x: 1000, y: 344 },
+  { edge: "outer base", x: 890, y: 456 },
+  { edge: "mid left", x: 796, y: 360 },
+];
 const PRESSURE_SCALE = 2.5;
 const PRESSURE_FIRST_DRIP_MS = 1350;
 const PRESSURE_DRIP_WARNING_MS = 650;
@@ -587,6 +608,25 @@ const PHASES = [
     wallTolerance: 20,
     completionThreshold: 0.9,
   },
+  {
+    number: 27,
+    name: "Amber Cascade",
+    inputPath: [
+      { x: 265, y: 312 },
+      { x: 405, y: 312 },
+      { x: 405, y: 408 },
+      { x: 280, y: 408 },
+      { x: 280, y: 330 },
+      { x: 382, y: 330 },
+      { x: 382, y: 390 },
+      { x: 302, y: 390 },
+      { x: 302, y: 344 },
+      { x: 340, y: 360 },
+    ],
+    inputTolerance: 9,
+    wallTolerance: 22,
+    completionThreshold: 0.9,
+  },
 ];
 
 const state = {
@@ -628,6 +668,11 @@ const state = {
   viscousDripsPassed: 0,
   razorWaves: 0,
   razorWavesCleared: 0,
+  cascadeWaves: 0,
+  cascadeWavesCleared: 0,
+  cascadeReversalGuardUntil: 0,
+  lastCascadeProgressAt: 0,
+  lastCascadeDrainAt: 0,
   integrity: 100,
   nodeLatched: false,
   nodeLocks: 0,
@@ -745,7 +790,7 @@ function nearestPathSegment(point) {
       phase.nodeSequence[nearest.segment] !== state.activeNode;
     const previousSegment = state.previousSample ? state.previousSample.segment : null;
     const tiedTracePrefersCandidate =
-      [7, 10, 23, 24, 26].includes(phase.number) &&
+      [7, 10, 23, 24, 26, 27].includes(phase.number) &&
       nearest &&
       Math.abs(distance - nearest.distance) < 0.001 &&
       previousSegment !== null &&
@@ -826,6 +871,14 @@ function phaseComplete() {
       state.activations >= 3 &&
       state.integrity > 0 &&
       state.razorWavesCleared >= 1 &&
+      state.coverage.every((segment) => segmentProgress(segment) >= phase.completionThreshold)
+    );
+  }
+  if (phase.number === 27) {
+    return (
+      state.activations >= 3 &&
+      state.integrity > 0 &&
+      state.cascadeWavesCleared >= 1 &&
       state.coverage.every((segment) => segmentProgress(segment) >= phase.completionThreshold)
     );
   }
@@ -935,7 +988,14 @@ function phaseComplete() {
 function setCoverage(segmentIndex, t1, t2) {
   const low = clamp(Math.floor(Math.min(t1, t2) * COVERAGE_SAMPLES), 0, COVERAGE_SAMPLES - 1);
   const high = clamp(Math.ceil(Math.max(t1, t2) * COVERAGE_SAMPLES), 0, COVERAGE_SAMPLES - 1);
-  for (let index = low; index <= high; index += 1) state.coverage[segmentIndex][index] = 1;
+  let gained = false;
+  for (let index = low; index <= high; index += 1) {
+    if (state.coverage[segmentIndex][index] === 0) gained = true;
+    state.coverage[segmentIndex][index] = 1;
+  }
+  if (gained && currentPhase().number === 27) {
+    state.lastCascadeProgressAt = performance.now();
+  }
 }
 
 function samplePointer() {
@@ -1051,7 +1111,7 @@ function samplePointer() {
   }
 
   if (
-    [13, 16, 18, 22].includes(phase.number) &&
+    [13, 16, 18, 22, 27].includes(phase.number) &&
     state.resinBlocks.some(
       (block) => Math.hypot(output.x - block.x, output.y - block.y) <= block.radius,
     )
@@ -1065,7 +1125,9 @@ function samplePointer() {
           ? "Hardened resin blocks this split-path segment. Trace the open path, then return after it thaws."
           : phase.number === 22
             ? "Hardened sap blocks this clamp. Release and trace open segments until the cluster thaws."
-            : "Hardened resin blocks this edge. Trace the clear perimeter and return after it thaws.",
+            : phase.number === 27
+              ? "Hardened cascade patch blocks the spiral. Trigger a third-activation reversal to clear it fast."
+              : "Hardened resin blocks this edge. Trace the clear perimeter and return after it thaws.",
     );
     return;
   }
@@ -1197,6 +1259,18 @@ function beginActivation() {
       setStatus(`Activation ${state.activations}: both belts reversed and effector momentum restored.`);
     } else if (currentPhase().number === 26) {
       setStatus(`Activation ${state.activations}: adjacent conveyors reversed; the next corner-drip wave flips direction.`);
+    } else if (currentPhase().number === 27) {
+      const now = performance.now();
+      state.cascadeReversalGuardUntil = now + CASCADE_REVERSAL_GUARD_MS;
+      state.lastCascadeProgressAt = now;
+      state.integrity = clamp(state.integrity + CASCADE_REVERSAL_INTEGRITY_GAIN, 0, 100);
+      const clearedPatch = state.resinBlocks.length > 0;
+      if (clearedPatch) state.resinBlocks.shift();
+      setStatus(
+        clearedPatch
+          ? `Activation ${state.activations}: reversal beat cleared a hardened patch and stabilized the spiral (+${CASCADE_REVERSAL_INTEGRITY_GAIN}% integrity).`
+          : `Activation ${state.activations}: reversal beat reversed both conveyors and centered cavern stability (+${CASCADE_REVERSAL_INTEGRITY_GAIN}% integrity).`,
+      );
     } else if ([3, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 21, 22].includes(currentPhase().number)) {
       setStatus(`Activation ${state.activations}: both adjacent belts reversed. All three pips lit.`);
     } else {
@@ -1237,6 +1311,8 @@ function beginActivation() {
               ? `Activation ${state.activations}. Trace through the hardening drips; the third reversal restores momentum.`
             : currentPhase().number === 26
               ? `Activation ${state.activations}. Micro-adjust at ${RAZOR_SCALE.toFixed(1)}× and watch the outer wall corners.`
+            : currentPhase().number === 27
+              ? `Activation ${state.activations}. Keep tracing the spiral; ride the third reversal to clear patches and stabilize.`
             : currentPhase().number === 8
               ? `Short burst ${state.activations}. Trace one corridor segment, then release at the corner.`
               : `Pantograph activated (${state.activations}). Trace the miniature line.`,
@@ -1957,6 +2033,125 @@ function updateRazorDrips() {
   if (phaseComplete()) finishPhase();
 }
 
+function updateAmberCascade() {
+  if (currentPhase().number !== 27 || !state.tutorialLocked || state.won || state.lost) return;
+
+  const now = performance.now();
+  if (!state.lastCascadeProgressAt) state.lastCascadeProgressAt = now;
+  if (!state.lastCascadeDrainAt) state.lastCascadeDrainAt = now;
+  const elapsedDrain = clamp((now - state.lastCascadeDrainAt) / 1000, 0, 0.1);
+  state.lastCascadeDrainAt = now;
+
+  // Thaw expired hardened patches
+  state.resinBlocks = state.resinBlocks.filter((block) => block.thawsAt > now);
+
+  // Deplete cavern integrity if player stalls without making trace progress
+  const guarded = state.cascadeReversalGuardUntil > now;
+  if (!guarded && now - state.lastCascadeProgressAt > CASCADE_STALL_GRACE_MS) {
+    state.integrity = clamp(state.integrity - CASCADE_DRAIN_PER_SECOND * elapsedDrain, 0, 100);
+    if (state.integrity === 0) {
+      losePhase();
+      return;
+    }
+  }
+
+  // Spawn staggered moving cascade waves
+  if (!state.nextDripAt) state.nextDripAt = now + CASCADE_FIRST_WAVE_MS;
+  if (now >= state.nextDripAt) {
+    const wave = state.cascadeWaves + 1;
+    const driftDirection = state.beltReversed ? -1 : 1;
+    const order = state.beltReversed ? [3, 2, 1, 0] : [0, 1, 2, 3];
+    order.forEach((lane, staggerIndex) => {
+      const startX = CASCADE_LANES[lane];
+      const patchSite = CASCADE_PATCH_SITES[(lane + wave) % CASCADE_PATCH_SITES.length];
+      state.resinDrips.push({
+        lane,
+        wave,
+        x: startX,
+        startX,
+        y: 205,
+        startedAt: now + staggerIndex * CASCADE_DRIP_STAGGER_MS,
+        falling: false,
+        direction: driftDirection,
+        hitStylus: false,
+        patchSite,
+      });
+    });
+    state.cascadeWaves = wave;
+    state.nextDripLane = (state.nextDripLane + 1) % CASCADE_LANES.length;
+    state.nextDripAt = now + CASCADE_WAVE_INTERVAL_MS;
+    setStatus(
+      `Cascade wave ${wave}: staggered drips drifting ${driftDirection > 0 ? "right" : "left"}. Keep tracing the spiral!`,
+    );
+  }
+
+  const activeDrops = [];
+  const previousWaves = new Set(state.resinDrips.map((drip) => drip.wave));
+  const clearedBefore = state.cascadeWavesCleared;
+  const stylus = state.active ? project(state.pointer) : null;
+  for (const drip of state.resinDrips) {
+    const elapsed = now - drip.startedAt;
+    if (elapsed < 0) {
+      activeDrops.push(drip);
+      continue;
+    }
+    drip.falling = elapsed >= CASCADE_DRIP_WARNING_MS;
+    const fallSeconds = Math.max(0, (elapsed - CASCADE_DRIP_WARNING_MS) / 1000);
+    drip.y = drip.falling ? 205 + fallSeconds * CASCADE_DRIP_SPEED : 205;
+    drip.x = clamp(
+      drip.startX + drip.direction * fallSeconds * CASCADE_DRIFT_SPEED,
+      CAVERN_BOUNDS.left + 12,
+      CAVERN_BOUNDS.right - 12,
+    );
+    if (drip.y > 520) {
+      if (
+        drip.lane === (drip.wave % CASCADE_LANES.length) &&
+        state.resinBlocks.length < CASCADE_MAX_PATCHES &&
+        !state.resinBlocks.some((b) => Math.hypot(b.x - drip.patchSite.x, b.y - drip.patchSite.y) < 12)
+      ) {
+        state.resinBlocks.push({
+          ...drip.patchSite,
+          radius: CASCADE_PATCH_RADIUS,
+          thawsAt: now + CASCADE_PATCH_DURATION_MS,
+        });
+        state.resinBlocksCreated += 1;
+        setStatus(`Hardened patch formed on ${drip.patchSite.edge}. Third activation clears it fast!`);
+      }
+      continue;
+    }
+    activeDrops.push(drip);
+
+    if (
+      state.active &&
+      drip.falling &&
+      !drip.hitStylus &&
+      !guarded &&
+      Math.hypot(stylus.x - drip.x, stylus.y - drip.y) <= RESIN_DRIP_RADIUS + 6
+    ) {
+      drip.hitStylus = true;
+      state.integrity = clamp(state.integrity - CASCADE_DRIP_DAMAGE, 0, 100);
+      if (state.integrity === 0) {
+        losePhase();
+        return;
+      }
+      setStatus(
+        `Cascade drip struck the active stylus! Cavern integrity ${Math.ceil(state.integrity)}%.`,
+      );
+    }
+  }
+  state.resinDrips = activeDrops;
+  const activeWaves = new Set(activeDrops.map((drip) => drip.wave));
+  for (const wave of previousWaves) {
+    if (!activeWaves.has(wave)) {
+      state.cascadeWavesCleared = Math.max(state.cascadeWavesCleared, wave);
+    }
+  }
+  if (state.cascadeWavesCleared > clearedBefore) {
+    setStatus(`Cascade wave ${state.cascadeWavesCleared} cleared. Maintain spiral progress before integrity drains!`);
+  }
+  if (phaseComplete()) finishPhase();
+}
+
 function updateCounterCurrentDrips() {
   if (currentPhase().number !== 15 || !state.tutorialLocked || state.won || state.lost) return;
 
@@ -2121,6 +2316,15 @@ function losePhase() {
       "<li>Retry Phase 26 with four hull pips and a fresh 4.0× corner trace.</li><li>Arrow keys step 2 px at a time for micro-adjustments inside the razor corridor.</li><li>Every third activation reverses both adjacent conveyors and flips the next wave direction.</li>";
     dialogAction.textContent = "Retry Phase 26";
     setStatus("Corner drips depleted the hull. Phase 26 failed.");
+  } else if (currentPhase().number === 27) {
+    dialogEyebrow.textContent = "CAVERN INTEGRITY LOST";
+    dialogTitle.textContent = "The amber cascade sealed the spiral";
+    dialogCopy.textContent =
+      "Cavern integrity depleted before the spiral trace finished. Keep tracing steadily, dodge staggered moving drips, and ride every third-activation reversal to clear hardened patches fast.";
+    dialogInstructions.innerHTML =
+      "<li>Retry Phase 27 with 100% cavern integrity and a fresh spiral blueprint.</li><li>Stalling for more than 1.8 seconds drains cavern integrity.</li><li>Every third activation clears a hardened patch, flips drift direction, and adds +10% stability.</li>";
+    dialogAction.textContent = "Retry Phase 27";
+    setStatus("Cavern integrity depleted during the amber cascade. Phase 27 failed.");
   } else {
     dialogEyebrow.textContent = "LINKAGE OVERLOAD";
     dialogTitle.textContent = "Tension maxed out";
@@ -2361,6 +2565,12 @@ function finishPhase() {
       `You micro-adjusted through the ${RAZOR_SCALE.toFixed(1)}× projection, connected every outer corner node between moving drips, and survived with ${Math.ceil(state.integrity / RAZOR_DRIP_DAMAGE)} hull pip${Math.ceil(state.integrity / RAZOR_DRIP_DAMAGE) === 1 ? "" : "s"} remaining.`;
     dialogInstructions.innerHTML =
       "<li>Phase 26 — Razor Scale complete.</li><li>Replay Phase 26 to sharpen your extreme-ratio micro-adjustments.</li>";
+  } else if (phase.number === 27) {
+    dialogTitle.textContent = "Amber cascade weathered";
+    dialogCopy.textContent =
+      `You traced the spiral through staggered cascade waves, cleared hardened patches on the reversal beats, and finished with ${Math.ceil(state.integrity)}% cavern integrity remaining.`;
+    dialogInstructions.innerHTML =
+      "<li>Phase 27 — Amber Cascade complete.</li><li>Replay Phase 27 to master the spiral rhythm.</li>";
   }
   dialogAction.textContent = state.phaseIndex < PHASES.length - 1
     ? `Continue to Phase ${PHASES[state.phaseIndex + 1].number}`
@@ -2393,6 +2603,11 @@ function showTutorial() {
   state.viscousDripsPassed = 0;
   state.razorWaves = 0;
   state.razorWavesCleared = 0;
+  state.cascadeWaves = 0;
+  state.cascadeWavesCleared = 0;
+  state.cascadeReversalGuardUntil = 0;
+  state.lastCascadeProgressAt = 0;
+  state.lastCascadeDrainAt = 0;
   state.integrity = 100;
   state.nodeLatched = false;
   state.nodeLocks = 0;
@@ -2560,6 +2775,11 @@ function showTutorial() {
       `Extreme ${RAZOR_SCALE.toFixed(1)}× ratio demands micro-adjustments on the blueprint tracer. Moving drips pressure the outer wall corners while you connect nodes.`;
     dialogInstructions.innerHTML =
       `<li><strong>Micro-adjust:</strong> every 1 px on the blueprint projects ${RAZOR_SCALE.toFixed(0)} px onto the wall; arrow keys step 2 px for precision.</li><li><strong>Corner drips:</strong> alternating waves sweep diagonally across the NW/SE and NE/SW outer corners; release before impact.</li><li><strong>Conveyors:</strong> every third activation reverses both adjacent conveyors and flips the next corner wave direction.</li>`;
+  } else if (phase.number === 27) {
+    dialogCopy.textContent =
+      "Staggered moving drips rain in waves over a spiral blueprint. Clear hardened patches fast and ride reversal beats to stay centered before cavern integrity depletes.";
+    dialogInstructions.innerHTML =
+      "<li><strong>Cascade waves:</strong> four staggered moving drips drift across the spiral wall; their drift flips with conveyor reversals.</li><li><strong>Hardened patches &amp; reversals:</strong> every third activation clears the oldest hardened patch, grants a brief stability shield, and restores +10% integrity.</li><li><strong>Cavern integrity:</strong> maintain steady trace progress; pausing longer than 1.8 seconds slowly drains integrity.</li>";
   } else if (phase.number === 8) {
     dialogCopy.textContent =
       "Follow the tight projected corridor one short activation burst at a time. Release at every corner before starting the next segment.";
@@ -2688,6 +2908,12 @@ function lockTutorial() {
   if (phase.number === 23) state.nextDripAt = performance.now() + TWIN_DRIFT_FIRST_WAVE_MS;
   if (phase.number === 24) state.nextDripAt = performance.now() + VISCOUS_FIRST_DRIP_MS;
   if (phase.number === 26) state.nextDripAt = performance.now() + RAZOR_FIRST_WAVE_MS;
+  if (phase.number === 27) {
+    const now = performance.now();
+    state.nextDripAt = now + CASCADE_FIRST_WAVE_MS;
+    state.lastCascadeProgressAt = now;
+    state.lastCascadeDrainAt = now;
+  }
   setStatus(
     phase.number === 1
       ? "Tutorial locked. Trace the straight blueprint line onto the wall."
@@ -2737,6 +2963,8 @@ function lockTutorial() {
                                           ? `Viscous Lock · ${VISCOUS_SCALE.toFixed(1)}× · third reversal restores momentum`
                                         : phase.number === 26
                                           ? `Razor Scale · ${RAZOR_SCALE.toFixed(1)}× · micro-adjust around moving corner drips`
+                                        : phase.number === 27
+                                          ? "Amber Cascade · trace the spiral · ride reversal beats to clear patches & restore stability"
                                           : "Trace all five checkpoints through the narrow corridor; plan around long-lived crusts and the third-activation reversal.",
   );
 }
@@ -2936,6 +3164,8 @@ function drawBlueprint() {
             ? "VISCOUS LOCK · TRACE THROUGH THE HARDENING DRIPS"
           : phase.number === 26
             ? `RAZOR SCALE · ${RAZOR_SCALE.toFixed(1)}× MICRO-ADJUSTMENT`
+          : phase.number === 27
+            ? "AMBER CASCADE · SPIRAL BLUEPRINT"
         : "MINIATURE BLUEPRINT",
     74,
     235,
@@ -3121,6 +3351,17 @@ function drawBlueprint() {
       "#edc27c",
       9,
     );
+  } else if (phase.number === 27) {
+    const guarded = state.cascadeReversalGuardUntil > performance.now();
+    label(
+      guarded
+        ? "REVERSAL BEAT ACTIVE · STABILITY SHIELDED"
+        : `CASCADE WAVES CLEARED: ${state.cascadeWavesCleared} · PATCHES: ${state.resinBlocks.length}/${CASCADE_MAX_PATCHES}`,
+      75,
+      462,
+      guarded ? "#83dacc" : "#edc27c",
+      9,
+    );
   }
   label(
     phase.number === 1
@@ -3171,6 +3412,8 @@ function drawBlueprint() {
                             ? "2.2× WALL TRACE · RELEASE DURING WARNED DRIPS"
                           : phase.number === 26
                             ? "4.0× MICRO-TRACE · CONNECT OUTER CORNER NODES"
+                          : phase.number === 27
+                            ? "SPIRAL TRACE · RIDE REVERSALS TO CLEAR PATCHES"
                       : `CHECKPOINTS ${state.checkpointIndex}/6 · RECOVER WALL OVERSHOOTS`,
     74,
     496,
@@ -3181,6 +3424,69 @@ function drawBlueprint() {
 
 function drawResinTelegraphs() {
   const phase = currentPhase();
+  if (phase.number === 27) {
+    const now = performance.now();
+    const driftDirection = state.beltReversed ? -1 : 1;
+    const guarded = state.cascadeReversalGuardUntil > now;
+    context.save();
+    for (let lane = 0; lane < CASCADE_LANES.length; lane += 1) {
+      const startX = CASCADE_LANES[lane];
+      const activeInLane = state.resinDrips.some((d) => d.lane === lane && now >= d.startedAt);
+      const glow = context.createLinearGradient(startX, 184, startX + driftDirection * 65, 520);
+      glow.addColorStop(0, activeInLane ? "rgba(255, 180, 70, 0.2)" : "rgba(255, 180, 70, 0.03)");
+      glow.addColorStop(1, activeInLane ? "rgba(255, 180, 70, 0.08)" : "rgba(255, 180, 70, 0.015)");
+      context.strokeStyle = activeInLane
+        ? "rgba(255, 194, 91, 0.9)"
+        : "rgba(223, 166, 91, 0.3)";
+      context.shadowColor = activeInLane ? "rgba(255, 171, 56, 0.72)" : "transparent";
+      context.shadowBlur = activeInLane ? 12 : 0;
+      context.lineWidth = activeInLane ? 2.5 : 1.5;
+      context.setLineDash([5, 7]);
+      context.beginPath();
+      context.moveTo(startX, 196);
+      context.lineTo(
+        clamp(startX + driftDirection * 64, CAVERN_BOUNDS.left + 12, CAVERN_BOUNDS.right - 12),
+        516,
+      );
+      context.stroke();
+      context.setLineDash([]);
+    }
+    if (guarded) {
+      context.strokeStyle = "rgba(131, 218, 204, 0.85)";
+      context.shadowColor = "rgba(131, 218, 204, 0.75)";
+      context.shadowBlur = 18;
+      context.lineWidth = 3;
+      context.beginPath();
+      context.arc(880, 360, 44, 0, Math.PI * 2);
+      context.stroke();
+    }
+    for (const drip of state.resinDrips) {
+      if (now < drip.startedAt) continue;
+      context.strokeStyle = "rgba(255, 195, 91, 0.45)";
+      context.lineWidth = drip.falling ? 4 : 2;
+      context.beginPath();
+      context.moveTo(drip.startX, 196);
+      context.lineTo(drip.x, drip.y - 6);
+      context.stroke();
+      context.fillStyle = drip.falling ? "#ffb248" : "#d8953c";
+      context.shadowColor = "#ffae3d";
+      context.shadowBlur = drip.falling ? 16 : 9;
+      context.beginPath();
+      context.arc(drip.x, drip.y, drip.falling ? 10 : 7, 0, Math.PI * 2);
+      context.fill();
+    }
+    context.restore();
+    label(
+      guarded
+        ? "REVERSAL BEAT · STABILITY PULSE & PATCH CLEARED"
+        : `AMBER CASCADE · DRIFT ${driftDirection > 0 ? "→" : "←"} · KEEP TRACING`,
+      700,
+      192,
+      guarded ? "#83dacc" : "#edc27c",
+      10,
+    );
+    return;
+  }
   if (phase.number === 26) {
     const warningLanes = new Set(
       state.resinDrips.filter((drip) => !drip.falling).map((drip) => drip.lane),
@@ -4346,11 +4652,13 @@ function drawWall() {
                                                             ? `VISCOUS LOCK · ${Math.ceil(state.integrity / VISCOUS_DRIP_DAMAGE)}/4 HULL PIPS · ${state.viscousDripsPassed} DRIP${state.viscousDripsPassed === 1 ? "" : "S"} CLEARED`
                                                           : phase.number === 26
                                                             ? `RAZOR SCALE · ${Math.ceil(state.integrity / RAZOR_DRIP_DAMAGE)}/4 HULL PIPS · ${state.razorWavesCleared} WAVE${state.razorWavesCleared === 1 ? "" : "S"} CLEARED`
+                                                          : phase.number === 27
+                                                            ? `AMBER CASCADE · ${Math.ceil(state.integrity)}% INTEGRITY · ${state.cascadeWavesCleared} WAVE${state.cascadeWavesCleared === 1 ? "" : "S"} CLEARED`
                     : phase.number === 8
                       ? "NARROW CORRIDOR · RELEASE AT EACH CORNER"
                       : `CHECKPOINTS ${state.checkpointIndex}/6 · TENSION ${Math.round(state.tension)}%`,
     672,
-    [21, 22, 23, 24, 26].includes(phase.number) ? 514 : 496,
+    [21, 22, 23, 24, 26, 27].includes(phase.number) ? 514 : 496,
     "#d8c28f",
     11,
   );
@@ -4405,7 +4713,7 @@ function drawWall() {
       8,
     );
   }
-  if ([13, 16, 18, 19, 22].includes(phase.number)) {
+  if ([13, 16, 18, 19, 22, 27].includes(phase.number)) {
     const now = performance.now();
     for (const block of state.resinBlocks) {
       const secondsLeft = Math.ceil(Math.max(0, block.thawsAt - now) / 1000);
@@ -4592,6 +4900,8 @@ function drawLinkage() {
                     ? `VISCOUS TRACE · FIXED ${currentScale().toFixed(1)}×`
                   : phase.number === 26
                     ? `RAZOR SCALE · FIXED ${currentScale().toFixed(1)}×`
+                  : phase.number === 27
+                    ? `CASCADE SPIRAL · ${currentScale().toFixed(1)}×`
           : `2-NODE LINKAGE · ${currentScale().toFixed(1)}×`,
     446,
     286,
@@ -4664,7 +4974,7 @@ function drawActivationPips() {
 
 function drawConveyor() {
   const direction = state.beltReversed ? -1 : 1;
-  if ([3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26].includes(currentPhase().number)) {
+  if ([3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27].includes(currentPhase().number)) {
     drawActivationPips();
     drawBelt(680, 572, 210, direction, `BELT A · ${direction > 0 ? "→" : "←"}`);
     drawBelt(912, 572, 210, -direction, `BELT B · ${direction > 0 ? "←" : "→"}`);
@@ -4714,6 +5024,8 @@ function drawHud() {
                         ? "VISCOUS HULL BREACH"
                       : phase.number === 26
                         ? "RAZOR HULL BREACH"
+                      : phase.number === 27
+                        ? "CAVERN INTEGRITY LOST"
           : "LINKAGE OVERLOAD"
       : state.won
         ? "TRACE COMPLETE"
@@ -4765,7 +5077,9 @@ function drawHud() {
                                                   ? "TIME THE TWIN DRIFTS"
                                                   : phase.number === 24
                                                     ? "RECOVER VISCOUS MOMENTUM"
-                                                    : "MICRO-ADJUST THE RAZOR SCALE",
+                                                    : phase.number === 26
+                                                      ? "MICRO-ADJUST THE RAZOR SCALE"
+                                                      : "RIDE THE AMBER CASCADE",
     72,
     99,
   );
@@ -4801,6 +5115,8 @@ function drawHud() {
             ? `${state.effectorSlowUntil > performance.now() ? "DRAG ACTIVE" : "MOMENTUM READY"} · REVERSAL IN ${next}`
           : phase.number === 26
             ? `FIXED ${RAZOR_SCALE.toFixed(1)}× · WAVE ${state.razorWavesCleared} CLEARED · REVERSAL IN ${next}`
+          : phase.number === 27
+            ? `WAVE ${state.cascadeWavesCleared} CLEARED · PATCHES ${state.resinBlocks.length}/${CASCADE_MAX_PATCHES} · REVERSAL IN ${next}`
         : phase.number === 19
           ? `SEAL CHECKPOINT ${state.checkpointIndex}/5 · REVERSAL IN ${next}`
       : state.tutorialLocked
@@ -4823,7 +5139,7 @@ function drawHud() {
     context.roundRect(922, 154, 192 * (state.tension / 100), 8, 4);
     context.fill();
   }
-  if ([12, 14, 17, 20, 21, 22, 23, 24, 26].includes(phase.number)) {
+  if ([12, 14, 17, 20, 21, 22, 23, 24, 26, 27].includes(phase.number)) {
     const integrityColor = state.integrity <= 35 ? "#ff6258" : "#f3bd61";
     label(
       phase.number === 12
@@ -4840,6 +5156,8 @@ function drawHud() {
               ? `HULL ${state.integrity}% · ${Math.ceil(state.integrity / VISCOUS_DRIP_DAMAGE)}/4 PIPS`
             : phase.number === 26
               ? `HULL ${state.integrity}% · ${Math.ceil(state.integrity / RAZOR_DRIP_DAMAGE)}/4 PIPS`
+            : phase.number === 27
+              ? `CAVERN INTEGRITY ${Math.ceil(state.integrity)}%`
           : `HULL INTEGRITY ${state.integrity}%`,
       922,
       145,
@@ -4913,6 +5231,8 @@ function drawHud() {
                                           ? "Drip contact slows the effector · third belt reversal restores momentum · protect hull integrity"
                                         : phase.number === 26
                                           ? "Extreme 4.0× micro-adjustments · moving drips pressure outer corners · paired belts flip every 3"
+                                        : phase.number === 27
+                                          ? "Staggered cascade over spiral · keep tracing to hold integrity · third flip clears a patch (+10%)"
                                           : "Trace checkpoints in order · narrow projected corridor · slow-cure blocks last 9.5s",
     72,
     642,
@@ -4933,6 +5253,7 @@ function render() {
   updateTwinDriftDrips();
   updateViscousDrips();
   updateRazorDrips();
+  updateAmberCascade();
   drawBackground();
   drawBlueprint();
   drawWall();
