@@ -12,6 +12,7 @@ const statusText = document.getElementById("game-status");
 const restartButton = document.getElementById("restart-button");
 const phaseTag = document.getElementById("phase-tag");
 const scaleToggle = document.getElementById("scale-toggle");
+const nodeToggle = document.getElementById("node-toggle");
 
 if (!context) {
   throw new Error("This browser does not support the Canvas 2D API.");
@@ -90,6 +91,21 @@ const PHASES = [
     wallTolerance: 32,
     completionThreshold: 0.9,
   },
+  {
+    number: 6,
+    name: "Node Swap",
+    inputPath: [
+      { x: 280, y: 335 },
+      { x: 340, y: 335 },
+      { x: 360, y: 390 },
+      { x: 420, y: 390 },
+    ],
+    nodeSequence: [0, 1, 0],
+    armReach: 255,
+    inputTolerance: 17,
+    wallTolerance: 34,
+    completionThreshold: 0.88,
+  },
 ];
 
 const state = {
@@ -98,6 +114,7 @@ const state = {
   driftEpoch: 0,
   scaleIndex: 0,
   scaleChanged: false,
+  activeNode: 0,
   tutorialLocked: false,
   active: false,
   won: false,
@@ -106,6 +123,7 @@ const state = {
   beltReversed: false,
   activationPips: 0,
   overshooting: false,
+  armClamped: false,
   pointer: { x: 290, y: 360 },
   coverage: [],
   coverageByScale: [],
@@ -155,7 +173,8 @@ function project(point, scale = currentScale(), pivot = currentPivot()) {
 }
 
 function nearestPathSegment(point) {
-  const path = currentPhase().inputPath;
+  const phase = currentPhase();
+  const path = phase.inputPath;
   let nearest = null;
 
   for (let index = 0; index < path.length - 1; index += 1) {
@@ -172,7 +191,13 @@ function nearestPathSegment(point) {
     const projectedPoint = { x: start.x + t * dx, y: start.y + t * dy };
     const distance = Math.hypot(point.x - projectedPoint.x, point.y - projectedPoint.y);
 
-    if (!nearest || distance < nearest.distance) {
+    const tiedNodePrefersCandidate =
+      phase.number === 6 &&
+      nearest &&
+      Math.abs(distance - nearest.distance) < 0.001 &&
+      phase.nodeSequence[index] === state.activeNode &&
+      phase.nodeSequence[nearest.segment] !== state.activeNode;
+    if (!nearest || distance < nearest.distance || tiedNodePrefersCandidate) {
       nearest = { segment: index, t, distance };
     }
   }
@@ -216,10 +241,23 @@ function setCoverage(segmentIndex, t1, t2) {
 
 function samplePointer() {
   const phase = currentPhase();
+  if (phase.number === 6 && state.armClamped) {
+    state.previousSample = null;
+    state.traceBreak = true;
+    setStatus("Maximum arm reach reached. The linkage remains attached to the fossilized pivot.");
+    return;
+  }
   const nearest = nearestPathSegment(state.pointer);
   if (nearest.distance > phase.inputTolerance) {
     state.previousSample = null;
     state.traceBreak = true;
+    return;
+  }
+
+  if (phase.number === 6 && phase.nodeSequence[nearest.segment] !== state.activeNode) {
+    state.previousSample = null;
+    state.traceBreak = true;
+    setStatus(`Switch to linkage node ${phase.nodeSequence[nearest.segment] === 0 ? "A" : "B"} to trace this segment.`);
     return;
   }
 
@@ -296,7 +334,7 @@ function beginActivation() {
 
   if (state.activations % 3 === 0) {
     state.beltReversed = !state.beltReversed;
-    if (currentPhase().number === 3 || currentPhase().number === 5) {
+    if ([3, 5, 6].includes(currentPhase().number)) {
       setStatus(`Activation ${state.activations}: both adjacent belts reversed. All three pips lit.`);
     } else {
       setStatus(`Activation ${state.activations}: the idle conveyor reversed direction.`);
@@ -341,12 +379,18 @@ function finishPhase() {
       "You feathered the drifting pivot, matched every checkpoint in order, and unlocked the final wall stroke.";
     dialogInstructions.innerHTML =
       "<li>Continue to Resin Ghost for the inactive drip warning lesson.</li><li>Or restart Phase 4 to practice the drifting pivot again.</li>";
-  } else {
+  } else if (phase.number === 5) {
     dialogTitle.textContent = "Warnings understood";
     dialogCopy.textContent =
       "You traced the rounded triangle, read the inactive resin warnings, and tracked the three-pip belt cycle.";
     dialogInstructions.innerHTML =
-      "<li>All five phases are complete.</li><li>Restart Phase 5 to practice the warning-glow trace again.</li>";
+      "<li>Continue to Node Swap to learn active linkage handoffs.</li><li>Or restart Phase 5 to practice the warning-glow trace again.</li>";
+  } else {
+    dialogTitle.textContent = "Linkage bridged";
+    dialogCopy.textContent =
+      "You switched between linkage nodes, kept each arm attached to the fossilized pivot, and traced the offset blueprint.";
+    dialogInstructions.innerHTML =
+      "<li>All six phases are complete.</li><li>Replay Phase 6 to practice the node handoffs again.</li>";
   }
   dialogAction.textContent = phase.number < PHASES.length
     ? `Continue to Phase ${phase.number + 1}`
@@ -366,9 +410,11 @@ function showTutorial() {
   state.activationPips = 0;
   state.scaleIndex = 0;
   state.scaleChanged = false;
+  state.activeNode = 0;
   state.checkpointIndex = 0;
   state.driftEpoch = performance.now();
   state.overshooting = false;
+  state.armClamped = false;
   state.pointer = { ...phase.inputPath[0] };
   const freshCoverage = () =>
     phase.inputPath.slice(1).map(() => new Uint8Array(COVERAGE_SAMPLES));
@@ -408,14 +454,21 @@ function showTutorial() {
       "Follow the shallow diagonal while the hinge drifts. Feather your input, match each checkpoint in order, then trace the final wall stroke.";
     dialogInstructions.innerHTML =
       "<li><strong>Mouse:</strong> drag slowly along the diagonal.</li><li><strong>Keyboard:</strong> hold Space and use arrows for small 2-pixel steps.</li><li>Match all three checkpoints to unlock the final stroke. Belts flip harmlessly; no drips are active.</li>";
-  } else {
+  } else if (phase.number === 5) {
     dialogCopy.textContent =
       "Ceiling cracks and amber glows mark where resin drips could fall, but every drip is inactive. Trace the rounded triangle and watch the three-pip belt counter.";
     dialogInstructions.innerHTML =
       "<li><strong>Trace:</strong> drag around the complete triangle with the mouse, or hold Space and use the arrows.</li><li>The amber warning glows are visual telegraphs only; no drips are active.</li><li>Three filled pips reverse both adjacent belts, then the cycle begins again.</li>";
+  } else {
+    dialogCopy.textContent =
+      "Trace the offset blueprint by switching between linkage nodes A and B at each bend. The arm stays clamped to the fossilized pivot, and every third activation reverses both side conveyors.";
+    dialogInstructions.innerHTML =
+      "<li><strong>Node swap:</strong> press N or use the node button to switch A/B while tracing.</li><li>Each segment requires its marked node; the arm cannot extend beyond its pivot reach.</li><li>Three filled pips reverse both adjacent conveyors.</li>";
   }
   scaleToggle.hidden = phase.number !== 3;
+  nodeToggle.hidden = phase.number !== 6;
   updateScaleControl();
+  updateNodeControl();
   dialogAction.textContent = "Lock tutorial & begin";
   overlay.hidden = false;
   setStatus(`${phase.name} ready. Lock in when you are ready to trace.`);
@@ -441,6 +494,21 @@ function toggleScale() {
   if (state.active) samplePointer();
 }
 
+function updateNodeControl() {
+  const nodeName = state.activeNode === 0 ? "A" : "B";
+  nodeToggle.textContent = `Node ${nodeName} · N to swap`;
+  nodeToggle.setAttribute("aria-label", `Linkage node ${nodeName} active. Activate to switch nodes.`);
+}
+
+function toggleNode() {
+  if (currentPhase().number !== 6 || !state.tutorialLocked || state.won) return;
+  state.activeNode = 1 - state.activeNode;
+  state.previousSample = null;
+  state.traceBreak = true;
+  updateNodeControl();
+  setStatus(`Linkage node ${state.activeNode === 0 ? "A" : "B"} active. Continue tracing the offset blueprint.`);
+}
+
 function lockTutorial() {
   state.tutorialLocked = true;
   overlay.hidden = true;
@@ -455,7 +523,9 @@ function lockTutorial() {
           ? "Dual ratios locked. Toggle a scale, then trace both V-shaped arms inside the wall bounds."
           : phase.number === 4
             ? "Pivot drifting. Match checkpoints 1, 2, and 3 in order to unlock the final wall stroke."
-            : "Resin warnings are inactive. Watch the three pips before the harmless belts reverse.",
+            : phase.number === 5
+              ? "Resin warnings are inactive. Watch the three pips before the harmless belts reverse."
+              : "Node A active. Switch nodes at each offset bend; the paired conveyors reverse every third activation.",
   );
 }
 
@@ -471,10 +541,33 @@ function handleDialogAction() {
 }
 
 function movePointer(point) {
-  state.pointer = {
+  const bounded = {
     x: clamp(point.x, BLUEPRINT_BOUNDS.left, BLUEPRINT_BOUNDS.right),
     y: clamp(point.y, BLUEPRINT_BOUNDS.top, BLUEPRINT_BOUNDS.bottom),
   };
+  const previousArmClamped = state.armClamped;
+  const phase = currentPhase();
+  if (phase.armReach) {
+    const pivot = currentPivot();
+    const dx = bounded.x - pivot.x;
+    const dy = bounded.y - pivot.y;
+    const distance = Math.hypot(dx, dy);
+    state.armClamped = distance > phase.armReach;
+    state.pointer = state.armClamped
+      ? {
+          x: pivot.x + (dx / distance) * phase.armReach,
+          y: pivot.y + (dy / distance) * phase.armReach,
+        }
+      : bounded;
+    if (!previousArmClamped && state.armClamped) {
+      setStatus("Maximum arm reach reached. The linkage remains attached to the fossilized pivot.");
+    } else if (previousArmClamped && !state.armClamped) {
+      setStatus("Arm returned within the fossilized pivot's reach.");
+    }
+  } else {
+    state.armClamped = false;
+    state.pointer = bounded;
+  }
   if (state.active) samplePointer();
 }
 
@@ -782,7 +875,9 @@ function drawWall() {
               ? state.checkpointIndex === 3
                 ? "FINAL WALL STROKE UNLOCKED"
                 : `CHECKPOINTS ${state.checkpointIndex}/3 · FINAL STROKE LOCKED`
-              : "AMBER GLOW · DRIPS INACTIVE",
+              : phase.number === 5
+                ? "AMBER GLOW · DRIPS INACTIVE"
+                : `OFFSET TRACE · NODE ${state.activeNode === 0 ? "A" : "B"} ACTIVE`,
     672,
     496,
     "#d8c28f",
@@ -866,8 +961,22 @@ function drawLinkage() {
   context.arc(pivot.x, pivot.y, 6, 0, Math.PI * 2);
   context.fill();
 
-  node(state.pointer.x, state.pointer.y, "#96e2e8", state.active ? 12 : 10);
+  node(
+    state.pointer.x,
+    state.pointer.y,
+    phase.number === 6 && state.activeNode === 1 ? "#e1a8ff" : "#96e2e8",
+    state.active ? 12 : 10,
+  );
   node(output.x, output.y, "#ffe09b", state.active ? 13 : 11);
+  if (phase.number === 6) {
+    label(
+      `NODE ${state.activeNode === 0 ? "A" : "B"}`,
+      state.pointer.x + 15,
+      state.pointer.y - 12,
+      state.activeNode === 0 ? "#96e2e8" : "#e1a8ff",
+      10,
+    );
+  }
   label(
     phase.number === 2
       ? "HINGE PIVOT"
@@ -875,13 +984,23 @@ function drawLinkage() {
         ? "DUAL-RATIO PIVOT"
         : phase.number === 4
           ? "DRIFTING PIVOT"
-          : "FIXED PIVOT",
+          : phase.number === 6
+            ? "FOSSILIZED PIVOT"
+            : "FIXED PIVOT",
     pivot.x - 43,
     pivot.y + 45,
     "#efd49c",
     11,
   );
-  label(`2-NODE LINKAGE · ${currentScale().toFixed(1)}×`, 446, 286, "#d9c18f", 11);
+  label(
+    phase.number === 6
+      ? `NODE ${state.activeNode === 0 ? "A" : "B"} ACTIVE · N TO SWAP`
+      : `2-NODE LINKAGE · ${currentScale().toFixed(1)}×`,
+    446,
+    286,
+    "#d9c18f",
+    11,
+  );
 }
 
 function node(x, y, color, radius) {
@@ -948,7 +1067,7 @@ function drawActivationPips() {
 
 function drawConveyor() {
   const direction = state.beltReversed ? -1 : 1;
-  if (currentPhase().number === 3 || currentPhase().number === 5) {
+  if ([3, 5, 6].includes(currentPhase().number)) {
     drawActivationPips();
     drawBelt(680, 572, 210, direction, `BELT A · ${direction > 0 ? "→" : "←"}`);
     drawBelt(912, 572, 210, -direction, `BELT B · ${direction > 0 ? "←" : "→"}`);
@@ -983,7 +1102,9 @@ function drawHud() {
             ? "TRACE THE V-SHAPE"
             : phase.number === 4
               ? "MATCH CHECKPOINTS"
-              : "TRACE THE TRIANGLE",
+                : phase.number === 5
+                  ? "TRACE THE TRIANGLE"
+                  : "SWAP LINKAGE NODES",
     72,
     99,
   );
@@ -1029,7 +1150,9 @@ function drawHud() {
             ? "Switch ratios, then trace both V-arms at one scale · stay inside bounds"
             : phase.number === 4
               ? "Feather 2 px at a time · match checkpoints in order · finish the wall stroke"
-              : "Read the amber warning glow · three pips cue harmless belt reversals",
+              : phase.number === 5
+                ? "Read the amber warning glow · three pips cue harmless belt reversals"
+                : "Press N at each bend to swap nodes · keep the arm within pivot reach",
     72,
     642,
   );
@@ -1077,6 +1200,12 @@ window.addEventListener("keydown", (event) => {
     return;
   }
 
+  if (event.key.toLowerCase() === "n" && currentPhase().number === 6 && !state.won) {
+    event.preventDefault();
+    toggleNode();
+    return;
+  }
+
   if (!state.tutorialLocked || state.won) return;
   const step = currentPhase().number === 4 ? 2 : 5;
   const moves = {
@@ -1108,6 +1237,7 @@ window.addEventListener("keyup", (event) => {
 
 dialogAction.addEventListener("click", handleDialogAction);
 scaleToggle.addEventListener("click", toggleScale);
+nodeToggle.addEventListener("click", toggleNode);
 restartButton.addEventListener("click", showTutorial);
 
 showTutorial();
