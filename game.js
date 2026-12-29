@@ -128,6 +128,22 @@ const PHASES = [
     wallTolerance: 28,
     completionThreshold: 0.88,
   },
+  {
+    number: 8,
+    name: "Narrow Throat",
+    inputPath: [
+      { x: 295, y: 315 },
+      { x: 330, y: 315 },
+      { x: 330, y: 345 },
+      { x: 365, y: 345 },
+      { x: 365, y: 375 },
+      { x: 400, y: 375 },
+      { x: 400, y: 405 },
+    ],
+    inputTolerance: 5,
+    wallTolerance: 9,
+    completionThreshold: 0.92,
+  },
 ];
 
 const state = {
@@ -137,6 +153,8 @@ const state = {
   scaleIndex: 0,
   scaleChanged: false,
   activeNode: 0,
+  burstSegmentIndex: 0,
+  carrierOffset: { x: 0, y: 0 },
   lastTraceMoveAt: 0,
   lastDecayAt: 0,
   lastCoveredSegment: 0,
@@ -161,6 +179,15 @@ const state = {
 
 function currentPhase() {
   return PHASES[state.phaseIndex];
+}
+
+function currentInputPath() {
+  const phase = currentPhase();
+  if (phase.number !== 8) return phase.inputPath;
+  return phase.inputPath.map((point) => ({
+    x: point.x + state.carrierOffset.x,
+    y: point.y + state.carrierOffset.y,
+  }));
 }
 
 function currentScale() {
@@ -211,10 +238,12 @@ function project(point, scale = currentScale(), pivot = currentPivot(scale)) {
 
 function nearestPathSegment(point) {
   const phase = currentPhase();
-  const path = phase.inputPath;
+  const path = currentInputPath();
   let nearest = null;
 
-  for (let index = 0; index < path.length - 1; index += 1) {
+  const firstSegment = phase.number === 8 ? state.burstSegmentIndex : 0;
+  const endSegment = phase.number === 8 ? firstSegment + 1 : path.length - 1;
+  for (let index = firstSegment; index < endSegment; index += 1) {
     const start = path[index];
     const end = path[index + 1];
     const dx = end.x - start.x;
@@ -320,6 +349,9 @@ function samplePointer() {
   if (nearest.distance > phase.inputTolerance) {
     state.previousSample = null;
     state.traceBreak = true;
+    if (phase.number === 8 && state.active) {
+      setStatus("Narrow corridor missed. Release, reposition, and start a fresh burst at the corner.");
+    }
     return;
   }
 
@@ -431,7 +463,10 @@ function beginActivation() {
 
   if (state.activations % 3 === 0) {
     state.beltReversed = !state.beltReversed;
-    if ([3, 5, 6, 7].includes(currentPhase().number)) {
+    if (currentPhase().number === 8) shiftBlueprintCarrier();
+    if (currentPhase().number === 8) {
+      setStatus(`Activation ${state.activations}: both belts reversed and the blueprint carrier shifted gently.`);
+    } else if ([3, 5, 6, 7].includes(currentPhase().number)) {
       setStatus(`Activation ${state.activations}: both adjacent belts reversed. All three pips lit.`);
     } else {
       setStatus(`Activation ${state.activations}: the idle conveyor reversed direction.`);
@@ -440,9 +475,24 @@ function beginActivation() {
     setStatus(
       currentPhase().number === 7
         ? `Pantograph activated (${state.activations}). Keep a steady pace through the loops.`
-        : `Pantograph activated (${state.activations}). Trace the miniature line.`,
+        : currentPhase().number === 8
+          ? `Short burst ${state.activations}. Trace one corridor segment, then release at the corner.`
+          : `Pantograph activated (${state.activations}). Trace the miniature line.`,
     );
   }
+}
+
+function shiftBlueprintCarrier() {
+  const nextOffset = state.beltReversed ? { x: 3, y: -2 } : { x: -3, y: 2 };
+  const shiftX = nextOffset.x - state.carrierOffset.x;
+  const shiftY = nextOffset.y - state.carrierOffset.y;
+  state.carrierOffset = nextOffset;
+  for (const point of state.trace) {
+    point.x -= SCALE * shiftX;
+    point.y -= SCALE * shiftY;
+  }
+  state.previousSample = null;
+  state.traceBreak = true;
 }
 
 function updateTraceDecay() {
@@ -479,6 +529,22 @@ function updateTraceDecay() {
 }
 
 function endActivation() {
+  if (currentPhase().number === 8 && state.active && !state.won) {
+    const phase = currentPhase();
+    const segmentIndex = state.burstSegmentIndex;
+    const path = currentInputPath();
+    const endpoint = path[segmentIndex + 1];
+    if (
+      state.coverage[segmentIndex] &&
+      segmentProgress(state.coverage[segmentIndex]) >= phase.completionThreshold &&
+      Math.hypot(state.pointer.x - endpoint.x, state.pointer.y - endpoint.y) <= phase.inputTolerance + 2
+    ) {
+      state.burstSegmentIndex += 1;
+      setStatus(
+        `Corner ${state.burstSegmentIndex}/${phase.inputPath.length - 1} reached. Start a short burst for the next corridor.`,
+      );
+    }
+  }
   state.active = false;
   state.previousSample = null;
 }
@@ -525,12 +591,18 @@ function finishPhase() {
       "You switched between linkage nodes, kept each arm attached to the fossilized pivot, and traced the offset blueprint.";
     dialogInstructions.innerHTML =
       "<li>Continue to Twin Loops to trace through two scaling zones.</li><li>Or replay Phase 6 to practice the node handoffs again.</li>";
-  } else {
+  } else if (phase.number === 7) {
     dialogTitle.textContent = "Twin loops traced";
     dialogCopy.textContent =
       "You closed both figure-eight loops across the two scale zones while keeping the wall trace moving.";
     dialogInstructions.innerHTML =
-      "<li>All seven phases are complete.</li><li>Replay Phase 7 to practice the twin-loop trace again.</li>";
+      "<li>Continue to Narrow Throat for the tight-corridor challenge.</li><li>Or replay Phase 7 to practice the twin-loop trace again.</li>";
+  } else {
+    dialogTitle.textContent = "Throat traversed";
+    dialogCopy.textContent =
+      "You stepped through every narrow corridor corner with short bursts and adapted to the shifting blueprint carrier.";
+    dialogInstructions.innerHTML =
+      "<li>All eight phases are complete.</li><li>Replay Phase 8 to practice the narrow-throat trace again.</li>";
   }
   dialogAction.textContent = phase.number < PHASES.length
     ? `Continue to Phase ${phase.number + 1}`
@@ -551,6 +623,8 @@ function showTutorial() {
   state.scaleIndex = 0;
   state.scaleChanged = false;
   state.activeNode = 0;
+  state.burstSegmentIndex = 0;
+  state.carrierOffset = { x: 0, y: 0 };
   state.lastTraceMoveAt = 0;
   state.lastDecayAt = 0;
   state.lastCoveredSegment = 0;
@@ -609,11 +683,16 @@ function showTutorial() {
       "Trace the offset blueprint by switching between linkage nodes A and B at each bend. The arm stays clamped to the fossilized pivot, and every third activation reverses both side conveyors.";
     dialogInstructions.innerHTML =
       "<li><strong>Node swap:</strong> press N or use the node button to switch A/B while tracing.</li><li>Each segment requires its marked node; the arm cannot extend beyond its pivot reach.</li><li>Three filled pips reverse both adjacent conveyors.</li>";
-  } else {
+  } else if (phase.number === 7) {
     dialogCopy.textContent =
       "Trace the closed figure-eight across two pantograph scaling zones. Keep moving while the stylus is active: pauses let the wall progress harden away.";
     dialogInstructions.innerHTML =
       "<li><strong>Trace:</strong> drag with the mouse or hold Space and use the arrows to follow the figure-eight.</li><li><strong>Zones:</strong> trace the upper loop in Zone A at 1.5×, then press T at the crossing for Zone B at 2.5×.</li><li>Keep a steady pace; pauses during an active trace let wall progress decay. Both side conveyors reverse every third activation.</li>";
+  } else {
+    dialogCopy.textContent =
+      "Follow the tight projected corridor one short activation burst at a time. Release at every corner before starting the next segment.";
+    dialogInstructions.innerHTML =
+      "<li><strong>Mouse:</strong> drag one corridor segment, then release at its corner.</li><li><strong>Keyboard:</strong> hold Space, feather the arrows through one segment, then release Space.</li><li>The corridor is narrow. Every third activation reverses both conveyors and gently shifts the blueprint carrier.</li>";
   }
   scaleToggle.hidden = ![3, 7].includes(phase.number);
   nodeToggle.hidden = phase.number !== 6;
@@ -686,9 +765,11 @@ function lockTutorial() {
             ? "Pivot drifting. Match checkpoints 1, 2, and 3 in order to unlock the final wall stroke."
             : phase.number === 5
               ? "Resin warnings are inactive. Watch the three pips before the harmless belts reverse."
-                : phase.number === 6
-                  ? "Node A active. Switch nodes at each offset bend; the paired conveyors reverse every third activation."
-                  : "Zone A active. Keep tracing steadily and press T at the crossing to switch scaling zones.",
+              : phase.number === 6
+                ? "Node A active. Switch nodes at each offset bend; the paired conveyors reverse every third activation."
+                : phase.number === 7
+                  ? "Zone A active. Keep tracing steadily and press T at the crossing to switch scaling zones."
+                  : "Trace one narrow corridor segment per activation; release at each corner.",
   );
 }
 
@@ -817,7 +898,7 @@ function drawPolyline(points) {
 
 function drawBlueprint() {
   const phase = currentPhase();
-  const path = phase.inputPath;
+  const path = currentInputPath();
   drawPanel(54, 202, 370, 326, "rgba(14, 25, 27, 0.82)", "rgba(119, 177, 194, 0.55)");
   context.save();
   context.beginPath();
@@ -913,11 +994,13 @@ function drawBlueprint() {
               ? "TRACE THE ROUNDED TRIANGLE"
               : phase.number === 6
                 ? "NODE A/B SWITCH AT EACH OFFSET BEND"
-                : "ZONE A: UPPER · ZONE B: LOWER · SWAP AT CROSSING",
+                : phase.number === 7
+                  ? "ZONE A: UPPER · ZONE B: LOWER · SWAP AT CROSSING"
+                  : "SHORT BURSTS · STOP AT EACH CORNER",
     74,
     496,
     "#88b9c0",
-    phase.number === 7 ? 10 : 12,
+    [7, 8].includes(phase.number) ? 10 : 12,
   );
 }
 
@@ -958,10 +1041,32 @@ function drawResinTelegraphs() {
   label("CEILING CRACKS · INACTIVE DRIP ZONES", 755, 192, "#edc27c", 10);
 }
 
+function drawCorridorWalls(path, halfWidth) {
+  context.save();
+  context.lineWidth = 2;
+  context.strokeStyle = "rgba(255, 150, 112, 0.84)";
+  for (let index = 0; index < path.length - 1; index += 1) {
+    const start = path[index];
+    const end = path[index + 1];
+    const dx = end.x - start.x;
+    const dy = end.y - start.y;
+    const length = Math.hypot(dx, dy);
+    const offsetX = (-dy / length) * halfWidth;
+    const offsetY = (dx / length) * halfWidth;
+    for (const direction of [-1, 1]) {
+      context.beginPath();
+      context.moveTo(start.x + offsetX * direction, start.y + offsetY * direction);
+      context.lineTo(end.x + offsetX * direction, end.y + offsetY * direction);
+      context.stroke();
+    }
+  }
+  context.restore();
+}
+
 function drawWall() {
   const phase = currentPhase();
   const pivot = currentPivot();
-  const path = phase.inputPath.map((point) => project(point, currentScale(), pivot));
+  const path = currentInputPath().map((point) => project(point, currentScale(), pivot));
   const wallPaths = phase.number === 7
     ? [
         phase.inputPath.slice(0, 5).map((point) =>
@@ -1051,6 +1156,7 @@ function drawWall() {
       context.stroke();
     });
   }
+  if (phase.number === 8) drawCorridorWalls(path, phase.wallTolerance);
   context.restore();
 
   context.fillStyle = "rgba(255, 219, 143, 0.84)";
@@ -1076,7 +1182,9 @@ function drawWall() {
                 ? "AMBER GLOW · DRIPS INACTIVE"
                 : phase.number === 6
                   ? `OFFSET TRACE · NODE ${state.activeNode === 0 ? "A" : "B"} ACTIVE`
-                  : "TWIN LOOPS · ZONE A 1.5× · ZONE B 2.5×",
+                  : phase.number === 7
+                    ? "TWIN LOOPS · ZONE A 1.5× · ZONE B 2.5×"
+                    : "NARROW CORRIDOR · RELEASE AT EACH CORNER",
     672,
     496,
     "#d8c28f",
@@ -1280,7 +1388,7 @@ function drawActivationPips() {
 
 function drawConveyor() {
   const direction = state.beltReversed ? -1 : 1;
-  if ([3, 5, 6, 7].includes(currentPhase().number)) {
+  if ([3, 5, 6, 7, 8].includes(currentPhase().number)) {
     drawActivationPips();
     drawBelt(680, 572, 210, direction, `BELT A · ${direction > 0 ? "→" : "←"}`);
     drawBelt(912, 572, 210, -direction, `BELT B · ${direction > 0 ? "←" : "→"}`);
@@ -1319,7 +1427,9 @@ function drawHud() {
                   ? "TRACE THE TRIANGLE"
                   : phase.number === 6
                     ? "SWAP LINKAGE NODES"
-                    : "TRACE TWIN LOOPS",
+                    : phase.number === 7
+                      ? "TRACE TWIN LOOPS"
+                      : "STEP THROUGH THE THROAT",
     72,
     99,
   );
@@ -1369,7 +1479,9 @@ function drawHud() {
                 ? "Read the amber warning glow · three pips cue harmless belt reversals"
                 : phase.number === 6
                   ? "Press N at each bend to swap nodes · keep the arm within pivot reach"
-                  : "Trace steadily; press T at the crossing to swap zones · progress decays during pauses",
+                  : phase.number === 7
+                    ? "Trace steadily; press T at the crossing to swap zones · progress decays during pauses"
+                    : "One short activation per segment · release at corners · carriers shift every third",
     72,
     642,
   );
@@ -1425,7 +1537,7 @@ window.addEventListener("keydown", (event) => {
   }
 
   if (!state.tutorialLocked || state.won) return;
-  const step = currentPhase().number === 4 ? 2 : 5;
+  const step = [4, 8].includes(currentPhase().number) ? 2 : 5;
   const moves = {
     ArrowLeft: [-step, 0],
     ArrowRight: [step, 0],
